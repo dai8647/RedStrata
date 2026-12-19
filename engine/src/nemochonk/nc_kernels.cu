@@ -381,6 +381,124 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
     }
 }
 
+__global__ void k_wide_write_read_rmsnorm_v4(float* __restrict__ streams,
+                                             const __nv_bfloat16* __restrict__ update,
+                                             const __nv_bfloat16* __restrict__ extra_update,
+                                             const float* __restrict__ write_logit,
+                                             const float* __restrict__ ret_logit,
+                                             float max_forget,
+                                             const float* __restrict__ read_logit,
+                                             const __nv_bfloat16* __restrict__ norm_w,
+                                             __nv_bfloat16* __restrict__ out,
+                                             int H, float eps, int8_t* pack) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int H4 = H >> 2;
+    __shared__ float s_warp[8];
+
+    const float w0 = 2.0f * d_sigmoid(write_logit[0]);
+    const float w1 = 2.0f * d_sigmoid(write_logit[1]);
+    const float w2 = 2.0f * d_sigmoid(write_logit[2]);
+    const float r0 = 1.0f - max_forget + max_forget * d_sigmoid(ret_logit[0]);
+    const float r1 = 1.0f - max_forget + max_forget * d_sigmoid(ret_logit[1]);
+    const float r2 = 1.0f - max_forget + max_forget * d_sigmoid(ret_logit[2]);
+    const float f0 = d_sigmoid(read_logit[0]);
+    const float f1 = d_sigmoid(read_logit[1]);
+    const float f2 = d_sigmoid(read_logit[2]);
+
+    float4* st0 = reinterpret_cast<float4*>(streams + (int64_t)t * 3 * H);
+    float4* st1 = st0 + H4;
+    float4* st2 = st1 + H4;
+    const uint2* upd4 = reinterpret_cast<const uint2*>(update + (int64_t)t * H);
+    const uint2* ext4 = extra_update ? reinterpret_cast<const uint2*>(extra_update + (int64_t)t * H) : nullptr;
+
+    float4 xr[6];
+    float sumsq = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        int i = tid + k * 256;
+        if (i < H4) {
+            uint2 u = upd4[i];
+            float2 u01 = nc_bf162_to_f32x2_dev(u.x);
+            float2 u23 = nc_bf162_to_f32x2_dev(u.y);
+            if (ext4) {
+                uint2 e = ext4[i];
+                float2 e01 = nc_bf162_to_f32x2_dev(e.x);
+                float2 e23 = nc_bf162_to_f32x2_dev(e.y);
+                u01.x += e01.x; u01.y += e01.y;
+                u23.x += e23.x; u23.y += e23.y;
+            }
+            float4 a = st0[i];
+            float4 b = st1[i];
+            float4 c = st2[i];
+            a.x = fmaf(a.x, r0, w0 * u01.x); a.y = fmaf(a.y, r0, w0 * u01.y);
+            a.z = fmaf(a.z, r0, w0 * u23.x); a.w = fmaf(a.w, r0, w0 * u23.y);
+            b.x = fmaf(b.x, r1, w1 * u01.x); b.y = fmaf(b.y, r1, w1 * u01.y);
+            b.z = fmaf(b.z, r1, w1 * u23.x); b.w = fmaf(b.w, r1, w1 * u23.y);
+            c.x = fmaf(c.x, r2, w2 * u01.x); c.y = fmaf(c.y, r2, w2 * u01.y);
+            c.z = fmaf(c.z, r2, w2 * u23.x); c.w = fmaf(c.w, r2, w2 * u23.y);
+            st0[i] = a;
+            st1[i] = b;
+            st2[i] = c;
+
+            float4 m;
+            m.x = d_bf16_round(fmaf(a.x, f0, fmaf(b.x, f1, c.x * f2)));
+            m.y = d_bf16_round(fmaf(a.y, f0, fmaf(b.y, f1, c.y * f2)));
+            m.z = d_bf16_round(fmaf(a.z, f0, fmaf(b.z, f1, c.z * f2)));
+            m.w = d_bf16_round(fmaf(a.w, f0, fmaf(b.w, f1, c.w * f2)));
+            xr[k] = m;
+            sumsq = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, sumsq))));
+        }
+    }
+
+    sumsq = warp_reduce_sum(sumsq);
+    int lane = tid & 31;
+    int wid  = tid >> 5;
+    if (lane == 0) s_warp[wid] = sumsq;
+    __syncthreads();
+    float total = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) total = warp_reduce_sum(total);
+    if (tid == 0) s_warp[0] = rsqrtf(total / (float)H + eps);
+    __syncthreads();
+    const float inv_rms = s_warp[0];
+
+    const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
+    uint2* out4 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        int i = tid + k * 256;
+        if (i < H4) {
+            uint2 wbits = nw4[i];
+            float2 w01 = nc_bf162_to_f32x2_dev(wbits.x);
+            float2 w23 = nc_bf162_to_f32x2_dev(wbits.y);
+            float4 m = xr[k];
+            uint2 ob;
+            ob.x = nc_f32x2_to_bf162_bits(m.x * inv_rms * w01.x, m.y * inv_rms * w01.y);
+            ob.y = nc_f32x2_to_bf162_bits(m.z * inv_rms * w23.x, m.w * inv_rms * w23.y);
+            out4[i] = ob;
+            if (pack) pack32::four(pack, t * H4 + i, gridDim.x * H,
+                nc_bf162_to_f32x2_dev(ob.x), nc_bf162_to_f32x2_dev(ob.y));
+        }
+    }
+}
+
+void nc_wide_write_read_rmsnorm(float* streams, const __nv_bfloat16* update,
+                                const __nv_bfloat16* extra_update,
+                                const float* d_write_logit, const float* d_ret_logit,
+                                float max_forget,
+                                const float* d_read_logit, const __nv_bfloat16* norm_w,
+                                __nv_bfloat16* out,
+                                int T, int H, int R, float eps, cudaStream_t stream, int8_t* pack) {
+    if (R == 3 && (H & 3) == 0 && H <= 6144) {
+        k_wide_write_read_rmsnorm_v4<<<T, 256, 0, stream>>>(
+            streams, update, extra_update, d_write_logit, d_ret_logit, max_forget,
+            d_read_logit, norm_w, out, H, eps, pack);
+    } else {
+        nc_wide_write(streams, update, extra_update, d_write_logit, d_ret_logit, max_forget, T, H, R, stream);
+        nc_wide_read_rmsnorm(streams, d_read_logit, norm_w, out, T, H, R, eps, stream, pack);
+    }
+}
+
 // One CTA per contiguous (token, stream) row. Static indices keep the dot
 // products in registers. All directions see the original, unmodified row.
 template<int K>
@@ -482,6 +600,72 @@ void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
 void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
                             __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, int8_t* pack) {
     k_rmsnorm_tmpl<float><<<T, 256, 0, stream>>>(in, w, out, H, eps, pack);
+}
+
+__global__ void k_add_rmsnorm_f32_to_bf16(const float* __restrict__ in,
+                                          const float* __restrict__ add_src,
+                                          const __nv_bfloat16* __restrict__ w,
+                                          __nv_bfloat16* __restrict__ out,
+                                          int H, float eps, int8_t* pack) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ float s_warp[8];
+    const float* row = in + (int64_t)t * H;
+    const float* arow = add_src ? (add_src + (int64_t)t * H) : nullptr;
+
+    // Cache up to 4 elems/thread in registers (covers H <= 1024, e.g. latent L=768 -> 3 elems/thread)
+    float reg[4];
+    float sumsq = 0.0f;
+    if (H <= 1024) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int h = tid + k * 256;
+            if (h < H) {
+                float x = row[h] + (arow ? arow[h] : 0.0f);
+                reg[k] = x;
+                sumsq = fmaf(x, x, sumsq);
+            }
+        }
+    } else {
+        for (int h = tid; h < H; h += 256) {
+            float x = row[h] + (arow ? arow[h] : 0.0f);
+            sumsq = fmaf(x, x, sumsq);
+        }
+    }
+
+    sumsq = warp_reduce_sum(sumsq);
+    int lane = tid & 31;
+    int wid  = tid >> 5;
+    if (lane == 0) s_warp[wid] = sumsq;
+    __syncthreads();
+    float tot = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) tot = warp_reduce_sum(tot);
+    if (tid == 0) s_warp[0] = rsqrtf(tot / (float)H + eps);
+    __syncthreads();
+    const float inv_rms = s_warp[0];
+
+    __nv_bfloat16* dst = out + (int64_t)t * H;
+    if (H <= 1024) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int h = tid + k * 256;
+            if (h < H) {
+                dst[h] = nc_f32_to_bf16_dev(reg[k] * inv_rms * nc_bf16_to_f32_dev(w[h]));
+                if (pack) pack32::one(pack, t * H + h, gridDim.x * H, dst[h]);
+            }
+        }
+    } else {
+        for (int h = tid; h < H; h += 256) {
+            float x = row[h] + (arow ? arow[h] : 0.0f);
+            dst[h] = nc_f32_to_bf16_dev(x * inv_rms * nc_bf16_to_f32_dev(w[h]));
+            if (pack) pack32::one(pack, t * H + h, gridDim.x * H, dst[h]);
+        }
+    }
+}
+
+void nc_add_rmsnorm_f32_to_bf16(const float* in, const float* add_src, const __nv_bfloat16* w,
+                                __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, int8_t* pack) {
+    k_add_rmsnorm_f32_to_bf16<<<T, 256, 0, stream>>>(in, add_src, w, out, H, eps, pack);
 }
 
 __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,

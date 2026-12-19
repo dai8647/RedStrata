@@ -54,6 +54,15 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const float* d_write_logit, const float* d_ret_logit,
                    float max_forget, int T, int H, int R, cudaStream_t stream);
 
+// Fused wide_write(streams) + next-stage wide_read_rmsnorm(streams -> out) in 1 launch (zero extra stream round-trip)
+void nc_wide_write_read_rmsnorm(float* streams, const __nv_bfloat16* update,
+                                const __nv_bfloat16* extra_update,
+                                const float* d_write_logit, const float* d_ret_logit,
+                                float max_forget,
+                                const float* d_read_logit, const __nv_bfloat16* norm_w,
+                                __nv_bfloat16* out,
+                                int T, int H, int R, float eps, cudaStream_t stream, int8_t* pack = nullptr);
+
 // Each [T,R,H] stream row: x <- x - sum_k scale[k] * dot(x,b[k]) * b[k].
 constexpr int NC_CVEC_MAX_RANK = 16;
 void nc_cvec_project(float* streams, const float* basis, const float* scales,
@@ -65,6 +74,10 @@ void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
 
 void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
                             __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, int8_t* pack = nullptr);
+
+// Fused (in + optional add_src) -> RMSNorm -> BF16 (supports zero-copy mapped host pointer for add_src)
+void nc_add_rmsnorm_f32_to_bf16(const float* in, const float* add_src, const __nv_bfloat16* w,
+                                __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream, int8_t* pack = nullptr);
 
 void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                        const __nv_bfloat16* b, __nv_bfloat16* out,

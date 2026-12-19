@@ -1,5 +1,5 @@
 {
-  "_comment": "RedStrata NemoChonk-Nano-95B-A7B-Heretic MXFP4_MOE (AMD HIP gfx1101 / RX 7800 XT 16GB + 96GB RAM, precision-first q6all + RDNA3 v_dot2_f32_bf16 + JA-protected FR-Spec 48K + Zero-Bubble Async Route + exact temp>0 MTP speculative sampling).",
+  "_comment": "RedStrata NemoChonk-Nano-95B-A7B-Heretic MXFP4_MOE (AMD HIP gfx1101 / RX 7800 XT 16GB + 96GB RAM, precision-first q6all + RDNA3 v_dot2_f32_bf16 + JA FR-Spec 48K + Zero-Bubble AsyncRoute + B-1 Fused Ops + Cost-Model Specter K*).",
   "exe": "C:/Users/dai86/Strata/build-hip-fork-gfx1101/strata-nemochonk.exe",
   "cwd": "C:/Users/dai86/Strata",
   "server_cwd": "C:/Users/dai86/Strata",
@@ -66,6 +66,8 @@
     "--draft-vocab",
     "49152",
     "--async-route",
+    "1",
+    "--specter",
     "1",
     "--serve"
   ],

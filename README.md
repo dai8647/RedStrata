@@ -176,3 +176,21 @@ Replacing the stock 55,000-token (`60.4 MiB`) draft head with a **49,152-token (
 | Japanese History (`temp=0.0`) | 67.96 tok/s | **70.79 tok/s** | **+4.2%** |
 | Japanese History (`temp=0.7`, production) | 79.24 tok/s (chunk2 83.7) | **85.78 tok/s** (chunk2 **96.2 tok/s**) | **+8.3%** |
 | Python Code (`temp=0.0`) | 78.76 tok/s | 78.08 tok/s (chunk2 **85.3**) | parity |
+
+
+### Stage 1+2: B-1 Kernel Fusion + Online Cost-Model Specter `K*` (2026-12-19)
+
+Eliminates **152 WDDM launches & transfers per decode step** (`~60,000` per 512 tokens) with **zero extra VRAM** and **bit-identical math**, paired with an online throughput-maximizing Specter `K*` profiler:
+
+- **Fused `nc_wide_write_read_rmsnorm` (`--fuse-ops 1`, default ON)**: Fuses `wide_write` + next-stage `wide_read_rmsnorm` across all 40 Attn->FFN transitions, 39 inter-block transitions, and the final readout (`-80` WDDM launches/step & `-80` `d_streams` round-trips).
+- **Zero-Copy Mapped `h_latent_cpu` + `nc_add_rmsnorm_f32_to_bf16`**: Reads CPU cold-expert latent output (`<= 12 KB`) directly from pinned mapped host memory inside the RMSNorm kernel (`-36` H2D copies & `-36` `nc_add_f32` launches/step).
+- **Online Cost-Model Specter `K*` (`--specter 1`) + `Vlen>=3` Admission Filter**: Maximizes `(1 + E[acc(K)]) / T_step(K)` using per-`Vlen` EMA timings, conditional per-position acceptance `p_cond[0..2]`, `1->2->3` warmup, 12-step round-robin probing, dynamic `--mtp-floor`, and committed/shared-expert priority admission.
+- *(Note: Coarse 1-block HIP Graph `--coarse-graphs` was A/B tested and explicitly rejected due to Windows WDDM ROCm 10.2 `hipGraphLaunch` instability.)*
+
+| Workload (`q6all` 95B, 512 tok, RX 7800 XT 16 GB) | Orig Baseline | Phase 1+2 (`FR48K+Async`) | **+ B-1 FuseOps + Specter `K*`** | Total Gain |
+|---|---:|---:|---:|---:|
+| Japanese History (`temp=0.0`, `floor=0.60`) | 42.57 tok/s | 49.81 tok/s | **53.42–54.08 tok/s** | **+25.5% to +27.0%** |
+| Japanese History (`temp=0.7`, production) | 40.97 tok/s | 47.86 tok/s | **50.70–51.22 tok/s** | **+23.7% to +25.0%** |
+| Python Code Refactoring (`temp=0.0`, `floor=0.50`) | 42.34 tok/s | 48.02 tok/s | **51.77 tok/s** (MTP **78.0%**) | **+22.3%** |
+| `--bench --pp 512 --tg 256` Cold Rep 1 | 36.35 tok/s | 38.90 tok/s | **44.67 tok/s** | **+22.9%** |
+| `--bench --pp 512 --tg 256` Warm Rep 2 / 3 | 45.71 / 46.32 | 44.36 / 43.13 | **48.25 / 48.37 tok/s** | **+5.6% / +4.4%** |

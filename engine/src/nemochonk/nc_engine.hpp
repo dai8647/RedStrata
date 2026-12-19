@@ -85,7 +85,8 @@ struct NcEngineOpts {
     bool suffix_draft = false;          // SuffixDecoding VRAM-0 CPU hybrid drafter with lazy batched MTP KV catchup
     int suffix_min_match = 3;           // Minimum matching suffix length for SuffixDecoding (>=3)
     bool async_route = false;           // Zero-bubble async GPU pipeline: enqueue split_hot+mixer+shared before route sync
-    bool specter_depth = false;         // Specter cache-aware dynamic MTP depth K* based on rolling VRAM hit rate
+    bool specter_depth = false;         // Specter cost-model online dynamic MTP depth K* & floor
+    bool fuse_ops = true;               // B-1 fused wide_write_read_rmsnorm + zero-copy mapped add_rmsnorm
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string cvec_file;              // NCV1 projection after each wide residual write
     float cvec_scale = 1.0f;

@@ -179,7 +179,8 @@ void print_usage() {
         "  --suffix-draft 0|1     Enable SuffixDecoding VRAM-0 CPU hybrid drafter (default: 0)\n"
         "  --suffix-min-match N   Minimum suffix match length for --suffix-draft (default: 3)\n"
         "  --async-route 0|1      Zero-bubble async route pipeline (overlap split_hot+mixer+shared with route sync)\n"
-        "  --specter 0|1          Specter cache-aware dynamic MTP depth K* (default: 0)\n"
+        "  --specter 0|1          Specter cost-model online dynamic MTP depth K* & floor (default: 0)\n"
+        "  --fuse-ops 0|1         Enable B-1 fused wide_write_read_rmsnorm + zero-copy add_rmsnorm (default: 1)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --cvec FILE            Project wide residual streams using an NCV1 basis\n"
         "  --cvec-scale F         Multiply per-direction strengths (default: 1.0)\n"
@@ -492,6 +493,7 @@ int main(int argc, char** argv) {
         else if (a == "--suffix-min-match") opts.suffix_min_match = std::atoi(nx().c_str());
         else if (a == "--async-route") opts.async_route = (std::atoi(nx().c_str()) != 0);
         else if (a == "--specter") opts.specter_depth = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--fuse-ops") opts.fuse_ops = (std::atoi(nx().c_str()) != 0);
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--cvec") opts.cvec_file = nx();
         else if (a == "--cvec-scale") {
