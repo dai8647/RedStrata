@@ -149,3 +149,19 @@ Built on top of the incredible work by:
 - **[synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF)** — MXFP4_MOE GGUF with intact `blk.40` MTP & DSA indexer
 
 See [LICENSE](LICENSE).
+
+
+### Phase 1+2: JA-Protected FR-Spec + Zero-Bubble Async Route Pipeline (2026-12-19)
+
+Added three lossless decode optimizations for `strata-nemochonk` on AMD RX 7800 XT 16 GB (`gfx1101`, Windows 11 WDDM / ROCm 10.2, precision-first `q6all`):
+
+- **JA-Protected FR-Spec (`--draft-vocab 49152`)**: Tekken v15 places `12,107 / 17,261` (70%) of Japanese/CJK tokens in the upper ID half `[131072..262143)`. Instead of naive prefix truncation, RedStrata packs a 49,152-row Q6 draft `lm_head` (`117 MiB`, 1 expert slot cost) protecting **100% of Japanese/CJK (`17,261`), partial UTF-8 (`2,340`), special/bytes (`1,256`), plus top-28,295 ASCII/Code tokens**. Target verification always uses the full 262,144-row `output_w` (mathematically lossless). Cuts draft time by **~46%**.
+- **Zero-Bubble Async Route Pipeline (`--async-route 1`)**: Eliminates the per-layer GPU idle bubble after `ahead::publish` by polling prior admissions first, recording a timing-disabled `route_ev`, and immediately enqueueing `split_hot + GDP/DSA mixer + shared_w1/w2` on `g.stream` before waiting on `route_ev` to dispatch CPU cold experts.
+- **Opt-in SuffixDecoding (`--suffix-draft 1`) & Specter Dynamic `K*` (`--specter 1`)**: Zero-VRAM CPU 3-gram suffix drafter with lazy batched `run_mtp_batch` KV catchup, plus rolling VRAM-hit-rate `K*` cap (`+12.1%` on cold `--bench` Rep 1: `38.90 -> 43.61 tok/s`).
+
+| Workload (`q6all`, 512 tok, RX 7800 XT 16 GB + DDR4-2666) | Baseline (`v0.1.83`) | + FR-Spec 48K + AsyncRoute | Gain |
+|---|---:|---:|---:|
+| Japanese History (`temp=0.0`, `--mtp-floor 0.60`) | 42.57 tok/s | **50.56 tok/s** | **+18.8%** |
+| Japanese History (`temp=0.7`, exact speculative sampling) | 40.97 tok/s | **47.86 tok/s** | **+16.8%** |
+| Python Code Refactoring (`temp=0.0`, `--mtp-floor 0.50`) | 42.34 tok/s | **48.02 tok/s** | **+13.4%** |
+| `--bench --pp 512 --tg 256` Cold Rep 1 (`+ --specter 1`) | 36.35 tok/s | **43.61 tok/s** | **+20.0%** |

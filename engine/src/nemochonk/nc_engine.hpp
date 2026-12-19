@@ -81,6 +81,11 @@ struct NcEngineOpts {
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     int mtp_depth = 3;                  // split 1..3, TP4 1..5 draft steps
+    int draft_vocab = 0;                // FR-Spec JA-protected draft lm_head shortlist size (0 = full vocab)
+    bool suffix_draft = false;          // SuffixDecoding VRAM-0 CPU hybrid drafter with lazy batched MTP KV catchup
+    int suffix_min_match = 3;           // Minimum matching suffix length for SuffixDecoding (>=3)
+    bool async_route = false;           // Zero-bubble async GPU pipeline: enqueue split_hot+mixer+shared before route sync
+    bool specter_depth = false;         // Specter cache-aware dynamic MTP depth K* based on rolling VRAM hit rate
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string cvec_file;              // NCV1 projection after each wide residual write
     float cvec_scale = 1.0f;
@@ -102,6 +107,9 @@ struct NcStats {
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
     uint64_t mtp_steps = 0;
+    uint64_t suffix_steps = 0;
+    uint64_t suffix_drafted = 0;
+    uint64_t suffix_accepted = 0;
     uint64_t cpu_groups = 0, draft_misses = 0, draft_lookups = 0, draft_calls = 0;
     uint64_t widths[4] = {}, reload_bytes = 0;
     double draft_ms = 0, verify_ms = 0, hot_ms = 0, wait_ms = 0, draft_wait_ms = 0;

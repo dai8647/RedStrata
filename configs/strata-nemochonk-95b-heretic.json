@@ -1,14 +1,14 @@
-﻿{
-  "_comment": "RedStrata NemoChonk-Nano-95B-A7B-Heretic MXFP4_MOE (AMD HIP gfx1101 / RX 7800 XT 16GB + 96GB RAM, precision-first q6all + RDNA3 v_dot2_f32_bf16 + exact temp>0 MTP speculative sampling).",
-  "exe": "<STRATA_DIR>/build-hip-fork-gfx1101/strata-nemochonk.exe",
-  "cwd": "<STRATA_DIR>",
-  "server_cwd": "<STRATA_DIR>",
+{
+  "_comment": "RedStrata NemoChonk-Nano-95B-A7B-Heretic MXFP4_MOE (AMD HIP gfx1101 / RX 7800 XT 16GB + 96GB RAM, precision-first q6all + RDNA3 v_dot2_f32_bf16 + JA-protected FR-Spec 48K + Zero-Bubble Async Route + exact temp>0 MTP speculative sampling).",
+  "exe": "C:/Users/dai86/Strata/build-hip-fork-gfx1101/strata-nemochonk.exe",
+  "cwd": "C:/Users/dai86/Strata",
+  "server_cwd": "C:/Users/dai86/Strata",
   "server_module": "serve/nemochonk_server.py",
   "arch": "nemochonk",
   "backend": "hip",
   "gpu": 0,
   "model_name": "NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE",
-  "log": "<STRATA_DIR>/serve-nemochonk-95b-heretic.log",
+  "log": "C:/Users/dai86/Strata/serve-nemochonk-95b-heretic.log",
   "reasoning_effort": "low",
   "sampling": {
     "temperature": 0.7,
@@ -17,15 +17,15 @@
     "min_p": 0.01
   },
   "lib_dirs": [
-    "<STRATA_DIR>/build-hip-fork-gfx1101",
-    "<STRATA_DIR>/build-hip-v0228-0176/rocm/bin"
+    "C:/Users/dai86/Strata/build-hip-fork-gfx1101",
+    "C:/Users/dai86/Strata/build-hip-v0228-0176/rocm/bin"
   ],
   "env": {
-    "ROCBLAS_TENSILE_LIBPATH": "<STRATA_DIR>/build-hip-v0228-0176/rocm/bin/rocblas/library"
+    "ROCBLAS_TENSILE_LIBPATH": "C:/Users/dai86/Strata/build-hip-v0228-0176/rocm/bin/rocblas/library"
   },
   "args": [
     "--model",
-    "<MODELS_DIR>/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF/NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf",
+    "C:/Users/dai86/.lmstudio/models/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF/NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf",
     "--max-context",
     "16384",
     "--dense-quant",
@@ -63,8 +63,11 @@
     "3",
     "--mtp-floor",
     "0.60",
+    "--draft-vocab",
+    "49152",
+    "--async-route",
+    "1",
     "--serve"
   ],
-  "match_gguf": "<MODELS_DIR>/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF/NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf"
+  "match_gguf": "C:/Users/dai86/.lmstudio/models/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF/NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf"
 }
-

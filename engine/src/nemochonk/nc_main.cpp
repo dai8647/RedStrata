@@ -175,6 +175,11 @@ void print_usage() {
         "  --seed N               RNG seed (default: 42)\n"
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
         "  --mtp-depth K          Alias for --mtp-drafts, split supports 1..3\n"
+        "  --draft-vocab N        FR-Spec JA-protected draft lm_head rows (0=full, e.g. 32768 or 49152)\n"
+        "  --suffix-draft 0|1     Enable SuffixDecoding VRAM-0 CPU hybrid drafter (default: 0)\n"
+        "  --suffix-min-match N   Minimum suffix match length for --suffix-draft (default: 3)\n"
+        "  --async-route 0|1      Zero-bubble async route pipeline (overlap split_hot+mixer+shared with route sync)\n"
+        "  --specter 0|1          Specter cache-aware dynamic MTP depth K* (default: 0)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --cvec FILE            Project wide residual streams using an NCV1 basis\n"
         "  --cvec-scale F         Multiply per-direction strengths (default: 1.0)\n"
@@ -482,6 +487,11 @@ int main(int argc, char** argv) {
         else if (a == "--seed") seed = std::stoull(nx().c_str());
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-depth" || a == "--mtp-drafts") opts.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--draft-vocab") opts.draft_vocab = std::atoi(nx().c_str());
+        else if (a == "--suffix-draft") opts.suffix_draft = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--suffix-min-match") opts.suffix_min_match = std::atoi(nx().c_str());
+        else if (a == "--async-route") opts.async_route = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--specter") opts.specter_depth = (std::atoi(nx().c_str()) != 0);
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--cvec") opts.cvec_file = nx();
         else if (a == "--cvec-scale") {
@@ -639,10 +649,17 @@ int main(int argc, char** argv) {
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
                             (unsigned long long)st.lru_promotions);
     if (st.mtp_steps > 0) {
-        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)",
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
                      100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
                      (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
+        if (st.suffix_steps > 0) {
+            std::fprintf(stderr, " | Suffix: steps=%llu acc=%llu/%llu (%.1f%%)",
+                         (unsigned long long)st.suffix_steps,
+                         (unsigned long long)st.suffix_accepted, (unsigned long long)st.suffix_drafted,
+                         100.0 * (double)st.suffix_accepted / std::max<double>(1.0, (double)st.suffix_drafted));
+        }
+        std::fprintf(stderr, "\n");
     }
     if (opts.split_profile && st.mtp_steps > 0) {
         std::fprintf(stderr,
@@ -767,10 +784,17 @@ int main(int argc, char** argv) {
                  (unsigned long long)st.total_expert_lookups,
                  (unsigned long long)st.lru_promotions);
     if (st.mtp_steps > 0) {
-        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)",
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
                      100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
                      (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
+        if (st.suffix_steps > 0) {
+            std::fprintf(stderr, " | Suffix: steps=%llu acc=%llu/%llu (%.1f%%)",
+                         (unsigned long long)st.suffix_steps,
+                         (unsigned long long)st.suffix_accepted, (unsigned long long)st.suffix_drafted,
+                         100.0 * (double)st.suffix_accepted / std::max<double>(1.0, (double)st.suffix_drafted));
+        }
+        std::fprintf(stderr, "\n");
     }
     if (opts.split_profile && st.mtp_steps > 0) {
         std::fprintf(stderr,
