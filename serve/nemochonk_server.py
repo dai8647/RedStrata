@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+"""OpenAI-compatible HTTP server wrapping strata-nemochonk --serve (RedStrata / AMD HIP).
+
+Zero third-party dependencies (Python stdlib only). Matches Strata serve.server CLI:
+  python serve/nemochonk_server.py --engine strata --config <config.json> --port 8080
+"""
+
+import argparse
+import base64
+import codecs
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+
+ID_BOS = 1
+ID_EOS = 2
+ID_INST = 3
+ID_INST_END = 4
+ID_SYS = 17
+ID_SYS_END = 18
+ID_THINK = 34
+ID_THINK_END = 35
+ID_SETTINGS = 36
+ID_SETTINGS_END = 37
+
+
+def _normalize_reasoning_effort(raw: Any) -> str:
+    if raw is None:
+        return "low"
+    s = str(raw).strip().lower()
+    if s in ("off", "none", "false", "0", "disabled"):
+        return "none"
+    if s in ("low", "minimal"):
+        return "low"
+    if s in ("medium", "med", "high"):
+        return "high"
+    if s in ("xhigh", "max"):
+        return "max"
+    return "low"
+
+
+def _flatten_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") == "text" and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif isinstance(item.get("content"), str):
+                    parts.append(item["content"])
+        return "".join(parts)
+    return str(content)
+
+
+class NemoChonkEngine:
+    def __init__(self, cfg: Dict[str, Any]):
+        self.cfg = cfg
+        self.exe = cfg["exe"]
+        self.cwd = cfg.get("cwd") or os.path.dirname(self.exe)
+        self.model_name = cfg.get("model_name") or "NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE"
+        self.sampling = dict(cfg.get("sampling") or {})
+        self.default_reasoning = _normalize_reasoning_effort(cfg.get("reasoning_effort", "low"))
+        self.log_path = cfg.get("log")
+        self.max_ctx = 8192
+        self.proc: Optional[subprocess.Popen] = None
+        self.ready = False
+        self.load_error: Optional[str] = None
+        self.lock = threading.Lock()
+        self._stderr_thread: Optional[threading.Thread] = None
+        self._log_fp = None
+
+    def _build_cmd_and_env(self) -> Tuple[List[str], Dict[str, str]]:
+        raw_args = list(self.cfg.get("args") or [])
+        args: List[str] = []
+        i = 0
+        has_serve = False
+        while i < len(raw_args):
+            a = str(raw_args[i])
+            if a == "--serve":
+                has_serve = True
+                args.append(a)
+                i += 1
+            elif a == "--max-context" and i + 1 < len(raw_args):
+                # Translate LlamaDock's --max-context override to strata-nemochonk's --ctx
+                val = str(raw_args[i + 1])
+                try:
+                    self.max_ctx = int(val)
+                except ValueError:
+                    pass
+                args.extend(["--ctx", val])
+                i += 2
+            elif a == "--ctx" and i + 1 < len(raw_args):
+                val = str(raw_args[i + 1])
+                try:
+                    self.max_ctx = int(val)
+                except ValueError:
+                    pass
+                args.extend([a, val])
+                i += 2
+            else:
+                args.append(a)
+                i += 1
+        if not has_serve:
+            args.append("--serve")
+
+        env = os.environ.copy()
+        lib_dirs = [str(d) for d in (self.cfg.get("lib_dirs") or []) if d]
+        if lib_dirs:
+            env["PATH"] = os.pathsep.join(lib_dirs) + os.pathsep + env.get("PATH", "")
+        for k, v in (self.cfg.get("env") or {}).items():
+            env[str(k)] = str(v)
+        return [self.exe] + args, env
+
+    def start(self) -> None:
+        cmd, env = self._build_cmd_and_env()
+        if self.log_path:
+            os.makedirs(os.path.dirname(os.path.abspath(self.log_path)), exist_ok=True)
+            self._log_fp = open(self.log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+        self._log(f"[nemochonk_server] launching: {' '.join(cmd)}")
+
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=self.cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+
+        def _pump_stderr():
+            assert self.proc and self.proc.stderr
+            for raw in self.proc.stderr:
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                self._log(line)
+
+        self._stderr_thread = threading.Thread(target=_pump_stderr, daemon=True)
+        self._stderr_thread.start()
+
+        assert self.proc.stdout
+        while True:
+            raw = self.proc.stdout.readline()
+            if not raw:
+                rc = self.proc.poll()
+                self.load_error = f"strata-nemochonk exited before READY (rc={rc})"
+                self._log(f"[nemochonk_server] ERROR: {self.load_error}")
+                return
+            line = raw.decode("utf-8", errors="replace").strip()
+            self._log(f"[engine] {line}")
+            if line.startswith("READY "):
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        self.max_ctx = int(parts[1])
+                    except ValueError:
+                        pass
+                self.ready = True
+                self._log(f"[nemochonk_server] READY max_ctx={self.max_ctx} model={self.model_name}")
+                return
+
+    def _log(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}"
+        try:
+            sys.stderr.write(line + "\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+        if self._log_fp:
+            try:
+                self._log_fp.write(line + "\n")
+            except Exception:
+                pass
+
+    def _ensure_alive(self) -> None:
+        if self.proc is None or self.proc.poll() is not None:
+            self.ready = False
+            self.start()
+            if not self.ready:
+                raise RuntimeError(self.load_error or "engine failed to start")
+
+    def encode_plain(self, text: str) -> List[int]:
+        if not text:
+            return []
+        assert self.proc and self.proc.stdin and self.proc.stdout
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        self.proc.stdin.write(f"ENC {b64}\n".encode("ascii"))
+        self.proc.stdin.flush()
+        while True:
+            raw = self.proc.stdout.readline()
+            if not raw:
+                raise RuntimeError("engine closed pipe during ENC")
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line.startswith("IDS"):
+                rest = line[3:].strip()
+                if not rest:
+                    return []
+                return [int(x) for x in rest.split(",") if x]
+
+    def build_prompt_ids(self, messages: List[Dict[str, Any]], reasoning_effort: str) -> List[int]:
+        ids: List[int] = [ID_BOS]
+        sys_parts: List[str] = []
+        turns: List[Dict[str, Any]] = []
+        for m in messages:
+            role = (m.get("role") or "user").lower()
+            text = _flatten_content(m.get("content"))
+            if role in ("system", "developer"):
+                if text:
+                    sys_parts.append(text)
+            else:
+                turns.append({"role": role, "content": text})
+
+        if sys_parts:
+            ids.append(ID_SYS)
+            ids.extend(self.encode_plain("\n\n".join(sys_parts)))
+            ids.append(ID_SYS_END)
+
+        if reasoning_effort and reasoning_effort != "none":
+            ids.append(ID_SETTINGS)
+            ids.extend(self.encode_plain(json.dumps({"reasoning_effort": reasoning_effort})))
+            ids.append(ID_SETTINGS_END)
+
+        # Render multi-turn Mistral v15 conversation
+        idx = 0
+        while idx < len(turns):
+            role = turns[idx]["role"]
+            text = turns[idx]["content"]
+            if role in ("user", "tool"):
+                # Merge consecutive user/tool messages into one [INST]...[/INST]
+                chunks = [text]
+                while idx + 1 < len(turns) and turns[idx + 1]["role"] in ("user", "tool"):
+                    idx += 1
+                    chunks.append(turns[idx]["content"])
+                ids.append(ID_INST)
+                ids.extend(self.encode_plain("\n\n".join(c for c in chunks if c)))
+                ids.append(ID_INST_END)
+            elif role == "assistant":
+                if text:
+                    ids.extend(self.encode_plain(text))
+                ids.append(ID_EOS)
+            idx += 1
+
+        # Ensure prompt ends ready for assistant reply
+        if not turns or turns[-1]["role"] == "assistant":
+            ids.append(ID_INST)
+            ids.append(ID_INST_END)
+        return ids
+
+    def generate(
+        self,
+        prompt_ids: List[int],
+        max_tokens: int,
+        temp: float,
+        top_p: float,
+        min_p: float,
+        top_k: int,
+        seed: int,
+    ):
+        assert self.proc and self.proc.stdin and self.proc.stdout
+        csv = ",".join(str(x) for x in prompt_ids)
+        cmd = (
+            f"GEN {max_tokens} temperature={temp:.4f} top_p={top_p:.4f} "
+            f"min_p={min_p:.5f} top_k={top_k} seed={seed} text=1 {csv}\n"
+        )
+        self.proc.stdin.write(cmd.encode("ascii"))
+        self.proc.stdin.flush()
+
+        pp_ms = 0.0
+        tg_ms = 0.0
+        while True:
+            raw = self.proc.stdout.readline()
+            if not raw:
+                raise RuntimeError("engine closed pipe during GEN")
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line.startswith("PP "):
+                parts = line.split()
+                if len(parts) >= 3:
+                    pp_ms = float(parts[2])
+            elif line.startswith("TOK "):
+                parts = line.split(" ", 2)
+                tid = int(parts[1])
+                piece = base64.b64decode(parts[2]) if len(parts) >= 3 and parts[2] else b""
+                yield ("tok", tid, piece)
+            elif line.startswith("DONE "):
+                parts = line.split()
+                if len(parts) >= 3:
+                    tg_ms = float(parts[2])
+                yield ("done", pp_ms, tg_ms)
+                return
+            elif line.startswith("ERR "):
+                raise RuntimeError(line[4:])
+
+    def shutdown(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                assert self.proc.stdin
+                self.proc.stdin.write(b"QUIT\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=5)
+            except Exception:
+                self.proc.kill()
+        if self._log_fp:
+            try:
+                self._log_fp.close()
+            except Exception:
+                pass
+
+
+def make_handler(engine: NemoChonkEngine):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            engine._log(f"[http] {self.address_string()} {fmt % args}")
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path in ("/health", "/healthz"):
+                if engine.ready:
+                    self._send_json(200, {"status": "ok"})
+                elif engine.load_error:
+                    self._send_json(500, {"status": "error", "error": engine.load_error})
+                else:
+                    self._send_json(503, {"status": "loading model"})
+                return
+            if path in ("/v1/models", "/models"):
+                self._send_json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": engine.model_name,
+                                "object": "model",
+                                "created": int(time.time()),
+                                "owned_by": "redstrata-nemochonk",
+                                "meta": {"n_ctx_train": engine.max_ctx},
+                            }
+                        ],
+                    },
+                )
+                return
+            if path == "/props":
+                self._send_json(
+                    200,
+                    {
+                        "default_generation_settings": {"n_ctx": engine.max_ctx},
+                        "total_slots": 1,
+                        "model_path": engine.model_name,
+                    },
+                )
+                return
+            self._send_json(404, {"error": {"message": f"Not found: {path}"}})
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path not in ("/v1/chat/completions", "/chat/completions"):
+                self._send_json(404, {"error": {"message": f"Not found: {path}"}})
+                return
+
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                req = json.loads(raw_body.decode("utf-8"))
+            except Exception as exc:
+                self._send_json(400, {"error": {"message": f"invalid JSON: {exc}"}})
+                return
+
+            if not engine.ready:
+                self._send_json(503, {"error": {"message": "model is still loading"}})
+                return
+
+            messages = req.get("messages") or []
+            stream = bool(req.get("stream", False))
+            max_tokens = req.get("max_completion_tokens") or req.get("max_tokens") or 4096
+            max_tokens = max(1, int(max_tokens))
+
+            samp = engine.sampling
+            temp = float(req["temperature"]) if req.get("temperature") is not None else float(samp.get("temperature", 0.7))
+            top_p = float(req["top_p"]) if req.get("top_p") is not None else float(samp.get("top_p", 0.95))
+            min_p = float(req["min_p"]) if req.get("min_p") is not None else float(samp.get("min_p", 0.01))
+            top_k = int(req["top_k"]) if req.get("top_k") is not None else int(samp.get("top_k", 20))
+            seed = int(req["seed"]) if req.get("seed") is not None else int(time.time_ns() & 0xFFFFFFFF)
+
+            effort = req.get("reasoning_effort")
+            if effort is None and isinstance(req.get("chat_template_kwargs"), dict):
+                ctk = req["chat_template_kwargs"]
+                if ctk.get("enable_thinking") is False:
+                    effort = "none"
+                elif "reasoning_effort" in ctk:
+                    effort = ctk["reasoning_effort"]
+            reasoning_effort = _normalize_reasoning_effort(effort) if effort is not None else engine.default_reasoning
+
+            stops = req.get("stop")
+            stop_list: List[str] = []
+            if isinstance(stops, str) and stops:
+                stop_list = [stops]
+            elif isinstance(stops, list):
+                stop_list = [str(s) for s in stops if s]
+
+            cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+            created = int(time.time())
+
+            with engine.lock:
+                try:
+                    engine._ensure_alive()
+                    prompt_ids = engine.build_prompt_ids(messages, reasoning_effort)
+                    avail = max(1, engine.max_ctx - len(prompt_ids) - 2)
+                    if max_tokens > avail:
+                        max_tokens = avail
+
+                    if stream:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.end_headers()
+
+                        def send_sse(payload: Dict[str, Any]) -> None:
+                            chunk = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+
+                        send_sse(
+                            {
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": engine.model_name,
+                                "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                            }
+                        )
+
+                        in_think = False
+                        dec = codecs.getincrementaldecoder("utf-8")("replace")
+                        comp_tokens = 0
+                        finish_reason = "length"
+                        pp_ms = 0.0
+                        tg_ms = 0.0
+                        content_acc = ""
+
+                        for ev in engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed):
+                            if ev[0] == "done":
+                                pp_ms, tg_ms = ev[1], ev[2]
+                                break
+                            _, tid, piece = ev
+                            if tid == ID_EOS:
+                                finish_reason = "stop"
+                                continue
+                            comp_tokens += 1
+                            if tid == ID_THINK:
+                                in_think = True
+                                continue
+                            if tid == ID_THINK_END:
+                                tail = dec.decode(b"", final=True)
+                                if tail:
+                                    send_sse(
+                                        {
+                                            "id": cid,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": engine.model_name,
+                                            "choices": [{"index": 0, "delta": {"reasoning_content": tail}, "finish_reason": None}],
+                                        }
+                                    )
+                                dec = codecs.getincrementaldecoder("utf-8")("replace")
+                                in_think = False
+                                continue
+                            text = dec.decode(piece, final=False)
+                            if not text:
+                                continue
+                            if not in_think:
+                                content_acc += text
+                            delta = {"reasoning_content": text} if in_think else {"content": text}
+                            send_sse(
+                                {
+                                    "id": cid,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": engine.model_name,
+                                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                                }
+                            )
+                            if not in_think and stop_list and any(s in content_acc for s in stop_list):
+                                finish_reason = "stop"
+
+                        tail = dec.decode(b"", final=True)
+                        if tail:
+                            delta = {"reasoning_content": tail} if in_think else {"content": tail}
+                            send_sse(
+                                {
+                                    "id": cid,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": engine.model_name,
+                                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                                }
+                            )
+
+                        tps = (comp_tokens / (tg_ms / 1000.0)) if tg_ms > 0 else 0.0
+                        engine._log(
+                            f"[gen] pt={len(prompt_ids)} ct={comp_tokens} pp={pp_ms:.0f}ms tg={tg_ms:.0f}ms ({tps:.2f} tok/s)"
+                        )
+                        send_sse(
+                            {
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": engine.model_name,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                                "usage": {
+                                    "prompt_tokens": len(prompt_ids),
+                                    "completion_tokens": comp_tokens,
+                                    "total_tokens": len(prompt_ids) + comp_tokens,
+                                },
+                                "timings": {
+                                    "prompt_n": len(prompt_ids),
+                                    "prompt_ms": pp_ms,
+                                    "predicted_n": comp_tokens,
+                                    "predicted_ms": tg_ms,
+                                    "predicted_per_second": round(tps, 2),
+                                },
+                            }
+                        )
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                        return
+
+                    # Non-streaming response
+                    in_think = False
+                    dec = codecs.getincrementaldecoder("utf-8")("replace")
+                    think_buf: List[str] = []
+                    content_buf: List[str] = []
+                    comp_tokens = 0
+                    finish_reason = "length"
+                    pp_ms = 0.0
+                    tg_ms = 0.0
+
+                    for ev in engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed):
+                        if ev[0] == "done":
+                            pp_ms, tg_ms = ev[1], ev[2]
+                            break
+                        _, tid, piece = ev
+                        if tid == ID_EOS:
+                            finish_reason = "stop"
+                            continue
+                        comp_tokens += 1
+                        if tid == ID_THINK:
+                            in_think = True
+                            continue
+                        if tid == ID_THINK_END:
+                            tail = dec.decode(b"", final=True)
+                            if tail:
+                                think_buf.append(tail)
+                            dec = codecs.getincrementaldecoder("utf-8")("replace")
+                            in_think = False
+                            continue
+                        text = dec.decode(piece, final=False)
+                        if text:
+                            (think_buf if in_think else content_buf).append(text)
+
+                    tail = dec.decode(b"", final=True)
+                    if tail:
+                        (think_buf if in_think else content_buf).append(tail)
+
+                    content_str = "".join(content_buf)
+                    for s in stop_list:
+                        pos = content_str.find(s)
+                        if pos >= 0:
+                            content_str = content_str[:pos]
+                            finish_reason = "stop"
+                    think_str = "".join(think_buf)
+                    tps = (comp_tokens / (tg_ms / 1000.0)) if tg_ms > 0 else 0.0
+                    engine._log(
+                        f"[gen] pt={len(prompt_ids)} ct={comp_tokens} pp={pp_ms:.0f}ms tg={tg_ms:.0f}ms ({tps:.2f} tok/s)"
+                    )
+
+                    msg_obj: Dict[str, Any] = {"role": "assistant", "content": content_str}
+                    if think_str:
+                        msg_obj["reasoning_content"] = think_str
+
+                    self._send_json(
+                        200,
+                        {
+                            "id": cid,
+                            "object": "chat.completion",
+                            "created": created,
+                            "model": engine.model_name,
+                            "choices": [{"index": 0, "message": msg_obj, "finish_reason": finish_reason}],
+                            "usage": {
+                                "prompt_tokens": len(prompt_ids),
+                                "completion_tokens": comp_tokens,
+                                "total_tokens": len(prompt_ids) + comp_tokens,
+                            },
+                            "timings": {
+                                "prompt_n": len(prompt_ids),
+                                "prompt_ms": pp_ms,
+                                "predicted_n": comp_tokens,
+                                "predicted_ms": tg_ms,
+                                "predicted_per_second": round(tps, 2),
+                            },
+                        },
+                    )
+                except Exception as exc:
+                    engine._log(f"[nemochonk_server] ERROR: {exc}")
+                    if not stream:
+                        self._send_json(500, {"error": {"message": str(exc)}})
+
+    return Handler
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--engine", default="strata")
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8080)
+    args = ap.parse_args()
+
+    with open(args.config, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    engine = NemoChonkEngine(cfg)
+    t_load = threading.Thread(target=engine.start, daemon=True)
+    t_load.start()
+
+    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+    engine._log(f"[nemochonk_server] listening on http://{args.host}:{args.port} (loading model...)")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        engine.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

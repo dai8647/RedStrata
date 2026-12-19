@@ -1,0 +1,151 @@
+# RedStrata
+
+**AMD Radeon RDNA3 (`gfx1101` / RX 7800 XT 16 GB) Specialized Fork & HIP Port of [Strata](https://github.com/Niko1221/Strata)**
+
+> **Mistral 5 NemoChonk-Nano 95B-A7B (`MXFP4_MOE`) at 51.6 tok/s (Japanese cold) / 53.1 tok/s (warm)**, **Qwen4-35B-A3B at 84–116 tok/s**, and **Swift-Qwen3.8-Flash-Next (83.6 GB) at 41.2 tok/s** — all running locally on a single **16 GB AMD RX 7800 XT (`gfx1101`) + 96 GB DDR4-2666 RAM (Windows 11 / ROCm HIP)**.
+
+---
+
+## Overview / 概要
+
+**RedStrata** brings AMD RDNA3 (`gfx1101`) native HIP support, low-level RDNA3 kernel optimizations, and Windows WDDM tuning to three frontier sparse-MoE model families on top of [Niko1221/Strata](https://github.com/Niko1221/Strata) and [alesha-pro/Strata (`mistral5-nano-sm86`)](https://github.com/alesha-pro/Strata):
+
+1. **Mistral 5 NemoChonk-Nano-95B-A7B (`strata-nemochonk`) — First AMD HIP Port & RDNA3 Acceleration**
+   - Ported the CUDA-only `strata-nemochonk` engine (`sm_86`) to AMD HIP (`gfx1101`, Wave32, ROCm 10.2) with full GGUF (`MXFP4_MOE` + built-in `blk.40` MTP) support.
+   - Achieved a **2.54× end-to-end speedup** (`20.34 → 51.65 tok/s` Japanese Turn-1 cold / `53.12 tok/s` warm) via Windows WDDM doorbell kicks, non-paging VRAM reserve discovery, 3-kernel `split_hot`, RDNA3 native `v_dot2_f32_bf16` + 1 KiB LDS `bf16x2` LUT, 4-row AVX2 Q8 cold-expert kernels, `Q4_H64` FWHT dense quant modes, and mathematically exact `temperature > 0` speculative sampling (`44.9–47.0 tok/s` at `temp=0.7`).
+   - Includes a zero-dependency OpenAI-compatible HTTP server ([serve/nemochonk_server.py](serve/nemochonk_server.py)) with streaming SSE, exact Tekken v15 tokenization, and `[THINK]...[/THINK]` → `reasoning_content` separation.
+2. **Qwen4-35B-A3B (`q4_lite` / Unbound / ja-fixed) — RX 7800 XT (`gfx1101`) Optimization Fork**
+   - Enabled `Rdna23Card::Rx7800Xt` (`gfx1101`) RDNA3 optimization paths (`STRATA_RDNA23`, `STRATA_RDNA3_MMVQ_DPP`, `STRATA_APEX_SPLIT`), preserved full MTP vocabulary for Japanese acceptance, and calibrated a custom RX 7800 XT `hipBLASLt 100500` tuning table (`0` prefill fallbacks, up to **7.59×** GEMM speedup).
+   - Achieved **84.7 tok/s** (JA Thinking), **97.3 tok/s** (Python Code), **1,912.5 tok/s** prefill (4.6K), **99.6–116.3 tok/s** warm cache, and **83.9 tok/s** decode even at **41K context** (`1,667.4 tok/s` prefill).
+3. **Swift-Qwen3.8-Flash-Next (`IQ3_S`, 83.55 GB) — 16 GB Hybrid Acceleration**
+   - Unified multi-geometry dispatcher (`tools/strata_dispatcher.cpp`) serving both `q4_lite` and `flash_next` from a single binary + shared ROCm DLLs, delivering **41.2 tok/s** sustained decode on 16 GB VRAM + 96 GB RAM.
+
+---
+
+## Testbed Hardware & Software / 検証環境
+
+| Component | Spec |
+| :--- | :--- |
+| **GPU** | AMD Radeon RX 7800 XT 16 GB (`gfx1101`, RDNA3, 60 CU, Wave32, 624 GB/s) |
+| **CPU** | AMD Ryzen 5 5500 (6C / 12T Zen 3, AVX2 + FMA) |
+| **RAM** | 96 GiB DDR4-2666 Dual-Channel (~30 GB/s) |
+| **Motherboard / PCIe** | ASUS TUF GAMING A520M-PLUS (**PCIe 3.0 x16**, ~12 GB/s) |
+| **OS & Toolchain** | Windows 11, TheRock ROCm `10.2.0` (`device-gfx1101`, Clang 24), MSVC `14.44`, CMake + Ninja |
+
+---
+
+## Benchmarks / 速度計測結果
+
+### 1. Mistral 5 NemoChonk-Nano-95B-A7B-Heretic (`MXFP4_MOE`, 51.4 GiB GGUF)
+
+Model: `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF` (native untouched MXFP4 experts + Q8_0 trunk + built-in `blk.40` MTP + DSA indexer). All unit tests pass **25/25** (`cos=1.0000000`, `exact=1`).
+
+#### Optimization Progression (RX 7800 XT 16 GB + 96 GB RAM)
+
+| Stage | `--bench` (`pp 512` / `tg 256`) | Japanese 512 tok (Turn-1 Cold) | Key Change |
+| :--- | :---: | :---: | :--- |
+| 0. Initial HIP port (BF16 dense, no MTP) | `20.34 tok/s` | — | `hip_compat/` Wave32 + `sudot4` DP4A port |
+| 1. + GGUF `q6all` + `blk.40` MTP + Q6 GDP | `27.71 tok/s` | — | Dense VRAM `6.04 → 4.01 GiB` (+25 slots/layer) |
+| 2. + Tuning (`--cpu-threads 6`, `--draft-slots 256`) | `30.58 tok/s` | — | 6 physical Zen 3 cores beat 12 SMT threads |
+| 3. + **Windows WDDM HIP doorbell kick** | `36.80 tok/s` | — | `(void)hipStreamQuery()` restores GPU/CPU overlap (**+39.4%**) |
+| 4. + GGUF `mtp_shortcut_moe=true` | `39.15 tok/s` (`pp 107.2`) | `31.10 tok/s` | Fixes GGUF `blk.40` draft graph |
+| 5. + **WDDM non-paging reserve (`--vram-reserve-gb 3.0`)** | `47.59 tok/s` | `40.63 tok/s` | Eliminates silent WDDM system-RAM spill (`split_hot` `3,141 → 1,289 ms`) |
+| 6. + **3-kernel `split_hot`** (zero memset, `T=1` fast path) | `47.44 tok/s` | `42.57 tok/s` | 6 → 3 kernels on `T=1`, fused `coalesce+map` |
+| 7. + **RDNA3 `v_dot2_f32_bf16` + 1 KiB LDS LUT** | **`48.94 tok/s`** (`pp 131.1`) / **`53.12 tok/s`** (warm Rep 3) | **`49.77 tok/s`** (`floor=0.60`, `q6all`) | 50 → 8 ALU ops per 8 MXFP4 weights (`split_hot` **-26.7%**, `pp` **+22.3%**) |
+| 8. + **`Q4_H64` FWHT dense quant (`q4mix` / `q4all`)** | **`52.28 tok/s`** (`q4mix`, `pp 134.9`) | **`51.65 tok/s`** (`q4all`, 9.89s) | Frees up to `-0.95 GiB` VRAM → `95–97/512` slots/layer |
+| 9. + **Exact `temp > 0` Speculative Sampling** (`temp=0.7`, `q6all`) | — | **`44.92 tok/s`** (CLI) / **`46.98 tok/s`** (HTTP API) | Exact Leviathan rejection sampling preserves MTP at `temp=0.7` |
+
+#### Dense Quantization Modes (`RESERVE=3.0`, `--draft-slots 256`, `--mtp-floor 0.60` for JA)
+
+| `--dense-quant` | Dense VRAM | VRAM Slots / MoE | `--bench` Rep 2 (`pp` / `tg`, MTP acc) | Japanese 512 tok Cold (MTP acc) | Recommendation |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`q6all`** | `4.01 GiB` | `86 / 512` | `131.09` / `48.94 tok/s` (72.9%) | `49.77 tok/s` (**69.1%**) | **Highest precision (production default)** |
+| **`q4mix`** (GDP/FFN Q4 + Head Q6) | `3.43 GiB` | `93 / 512` | `133.09` / **`52.28 tok/s`** (**76.0%**) | `48.77 tok/s` (54.5%) | Fastest English / Code + high acc |
+| **`q4mix+`** (DSA/Latent Q4 + Head Q6) | `3.24 GiB` | `95 / 512` | `134.25` / `50.39 tok/s` (68.6%) | **`50.63 tok/s`** (64.0%) | Best JA speed/precision balance |
+| **`q4all`** (GDP/FFN/Head Q4) | `3.25 GiB` | `95 / 512` | `134.33` / `50.47 tok/s` (65.0%) | **`51.65 tok/s`** (61.1%, 9.89s) | Fastest Japanese cold decode |
+| `q4full` (All except Router/Indexer Q4) | `3.06 GiB` | `97 / 512` | **`134.88`** / `51.82 tok/s` (65.8%) | `51.27 tok/s` (54.1%) | Minimum Dense VRAM |
+
+---
+
+### 2. Qwen4-35B-A3B (`q4_lite` / `Uncensored-ja-fixed` & `Unbound-Q4_K_M-Paired`)
+
+Full A/B report: [docs/FORK_BENCH_REPORT_QWEN4.md](docs/FORK_BENCH_REPORT_QWEN4.md) | Fork patch: [patches/strata-qwen4-flashnext-gfx1101.patch](patches/strata-qwen4-flashnext-gfx1101.patch)
+
+#### Deterministic A/B (`temperature=0.0`, `--max-context 65536`)
+
+| Prompt | Baseline (`0.1.76`) PP / Dec | RedStrata (`gfx1101` RDNA23 + LT) PP / Dec | Gain |
+| :--- | ---: | ---: | ---: |
+| **P1 Japanese Thinking** (55 pt / 384 ct) | `107.2` / `76.3 tok/s` | **`117.5`** / **`84.7 tok/s`** | **Dec +11.0%** / PP +9.6% |
+| **P2 Python Code** (59 pt / 512 ct) | `99.6` / `90.8 tok/s` | `98.9` / **`97.3 tok/s`** | **Dec +7.2%** |
+| **P3 Long Prefill** (4,679 pt) | `1,631.8` / `60.7 tok/s` | **`1,912.5`** / **`71.5 tok/s`** | **PP +17.2%** / **Dec +17.8%** |
+| **P4 Japanese Prose** (64 pt) | `99.6` / `77.3 tok/s` | **`102.2`** / **`84.0 tok/s`** | **Dec +8.7%** |
+| **Warm Cache 2nd Turn** (P1 / P2 / P4) | — | **`99.6` / `108.6` / `116.3 tok/s`** | — |
+| **Long Context Live (41K ctx, Unbound)** | — | **`1,667.4 tok/s`** PP (32.7K fresh) / **`83.9 tok/s`** Dec | `79/96` MTP acc |
+
+---
+
+### 3. Swift-Qwen3.8-Flash-Next (`IQ3_S`, 83.55 GB GGUF)
+
+| Metric | Value (`build-hip-fork-gfx1101`, 16 GB VRAM + 42.1 GiB pinned RAM) |
+| :--- | :--- |
+| **Decode** | **`41.2 tok/s`** (`60/96` MTP drafts accepted, 0 GB disk spill) |
+| **Short Prefill (80 pt)** | `63.9 tok/s` (with `gfx1101` hipBLASLt tuning table) |
+| **Context** | `65,536` (`--kv k8v4`, `--pcie-frac 0.35`, `--vram-reserve-mib 1152`) |
+
+---
+
+## Key AMD RDNA3 / Windows WDDM Engineering Findings / 主な技術的知見
+
+1. **Windows WDDM HIP Doorbell Kick (`+39.4%`)**: On Windows WDDM ROCm, `hipStream` submissions are batched in user-mode queues until a flush/sync, preventing GPU `split_hot` and CPU cold-expert workers from overlapping. Calling `(void)hipStreamQuery(stream)` right after launching `split_hot` and `copy_stream` promotions rings the hardware doorbell immediately and restores full GPU/CPU overlap.
+2. **Windows WDDM Silent VRAM Paging Cliff (`+23–34%`)**: On a 16 GB RX 7800 XT under Windows 11, leaving only `0.85 GiB` reserve (`free ≈ 169 MiB`) causes WDDM to silently demote part of the expert pool to system RAM over PCIe 3.0, slashing `split_hot` from `~250 GB/s` down to `~36 GB/s` (`3,141 ms → 1,289 ms`). Raising `--vram-reserve-gb 3.0` (`used ≤ ~14.6 GB`) eliminates paging completely.
+3. **RDNA3 Native `v_dot2_f32_bf16` + 1 KiB LDS `bf16x2` LUT (`-26.7%` MoE kernel, `+22.3%` prefill)**: Replacing emulated `prmt.b32` + scalar `fmaf` MXFP4 unpacking (~50 ALU ops per 8 weights) with a 256-entry `bf16x2` LDS lookup table (`1 KiB`) + native RDNA3 `v_dot2_f32_bf16` cuts the inner loop to 8 instructions with exact BF16×BF16→FP32 parity (`cos=1.0000000`).
+4. **3-Kernel `split_hot` on `T=1`**: For single-token decode, top-10 router outputs are guaranteed unique; eliminating `cudaMemsetAsync`, `coalesce`, and `map_tiles` drops `split_hot` from 6 kernels to 3 (`gemv_split1<w1>`, `gemv_split1<w2>`, `reduce_split`).
+5. **Exact `temperature > 0` Speculative Sampling**: Verifying greedy MTP drafts (`q(d)=1`) with Leviathan rejection probability `p_target(d)` and residual sampling `p_target(x)/(1 - p_target(d))` preserves mathematically identical target sampling while keeping `45–47 tok/s` at `temperature=0.7`.
+
+---
+
+## Build & Run (`strata-nemochonk` on Windows ROCm 10.2 / `gfx1101`)
+
+### Prerequisites
+- Windows 10/11 + AMD Adrenalin driver supporting ROCm 10.2 (`gfx1101` / RDNA3)
+- Visual Studio 2022 Build Tools (`MSVC 14.44+`), CMake, Ninja
+- Python venv with TheRock ROCm SDK (`rocm[libraries,devel,device-gfx1101]`)
+
+### Build
+Edit the paths at the top of [build_hip_gfx1101.bat](build_hip_gfx1101.bat) (`VS_VCVARS`, `ROCM_SDK`) and run:
+```bat
+build_hip_gfx1101.bat
+```
+Verify unit tests (all 25/25 should PASS):
+```powershell
+$env:ROCBLAS_TENSILE_LIBPATH = "<ROCM_SDK>\bin\rocblas\library"
+.\build-hip-gfx1101\nc_unit_test.exe
+```
+
+### Run OpenAI-Compatible HTTP Server (`:8080`)
+Copy [configs/strata-nemochonk-95b-heretic.json](configs/strata-nemochonk-95b-heretic.json), fill in your model & ROCm paths, and run:
+```powershell
+python serve/nemochonk_server.py --engine strata --config configs/strata-nemochonk-95b-heretic.json --port 8080
+```
+
+---
+
+## Repository Structure
+
+- `engine/` — Complete buildable AMD HIP (`gfx1101`) `strata-nemochonk` C++/HIP source (`hip_compat/`, `v_dot2_f32_bf16`, 3-kernel `split_hot`, 4-row AVX2 Q8, `Q4_H64`, exact `temp > 0` speculative sampling)
+- `serve/nemochonk_server.py` — Zero-dependency OpenAI-compatible HTTP server (SSE streaming, Tekken v15 tokenization, `reasoning_content`)
+- `patches/strata-qwen4-flashnext-gfx1101.patch` — Complete RX 7800 XT (`gfx1101`) patch set for `Qwen4-35B` (`q4_lite`) & `Swift-Qwen3.8-Flash-Next` (`STRATA_RDNA23`, `STRATA_RDNA3_MMVQ_DPP`, `STRATA_APEX_SPLIT`, multi-geometry dispatcher)
+- `configs/` — Sanitized example configs for NemoChonk-95B, Qwen4-35B-Unbound, and Swift-Qwen3.8-Flash-Next
+- `docs/FORK_BENCH_REPORT_QWEN4.md` — Detailed Qwen4-35B RX 7800 XT A/B benchmark report
+- `build_hip_gfx1101.bat` — Windows ROCm 10.2 HIP build script for `gfx1101`
+
+---
+
+## Credits & Upstream
+
+Built on top of the incredible work by:
+- **[Niko1221/Strata](https://github.com/Niko1221/Strata)** — Strata hybrid MoE engine
+- **[alesha-pro/Strata (`mistral5-nano-sm86`)](https://github.com/alesha-pro/Strata)** — Original CUDA `strata-nemochonk` engine
+- **[synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF)** — MXFP4_MOE GGUF with intact `blk.40` MTP & DSA indexer
+
+See [LICENSE](LICENSE).
