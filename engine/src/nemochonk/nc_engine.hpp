@@ -87,6 +87,10 @@ struct NcEngineOpts {
     bool async_route = false;           // Zero-bubble async GPU pipeline: enqueue split_hot+mixer+shared before route sync
     bool specter_depth = false;         // Specter cost-model online dynamic MTP depth K* & floor
     bool fuse_ops = true;               // B-1 fused wide_write_read_rmsnorm + zero-copy mapped add_rmsnorm
+    bool apto_steal = false;            // Stage 4 Apto Deque self-adaptive GPU work-stealing on T>=3 & M>=apto_min_cold
+    int apto_min_cold = 12;             // Minimum cold experts per layer to trigger GPU slab work-stealing
+    std::string kv_quant = "bf16";      // Phase 3 DSA KV cache format: bf16 (default) or tq4 (TurboQuant 4-bit FWHT+Lloyd-Max)
+    bool quest_pages = false;           // Phase 3 Quest non-eviction page-pruned DSA indexer (64-tok pages, active >8K ctx)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string cvec_file;              // NCV1 projection after each wide residual write
     float cvec_scale = 1.0f;
@@ -111,6 +115,8 @@ struct NcStats {
     uint64_t suffix_steps = 0;
     uint64_t suffix_drafted = 0;
     uint64_t suffix_accepted = 0;
+    uint64_t apto_steals = 0;
+    uint64_t apto_experts_gpu = 0;
     uint64_t cpu_groups = 0, draft_misses = 0, draft_lookups = 0, draft_calls = 0;
     uint64_t widths[4] = {}, reload_bytes = 0;
     double draft_ms = 0, verify_ms = 0, hot_ms = 0, wait_ms = 0, draft_wait_ms = 0;

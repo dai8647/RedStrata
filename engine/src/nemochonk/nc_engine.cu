@@ -17,6 +17,7 @@
 #include <sched.h>
 #endif
 #include "nc_mqa_fast_sm86.cuh"
+#include "nc_turboquant_sm86.cuh"
 #include "nc_mxfp4_decode_sm86.cuh"
 #include "nc_gdp_wy_sm86.cuh"
 #include <cuda_fp8.h>
@@ -290,7 +291,13 @@ struct GdpState {
 struct DsaCache {
     __nv_bfloat16* k_cache = nullptr;
     __nv_bfloat16* v_cache = nullptr;
+    uint32_t*      k_q4 = nullptr;
+    __half*        k_scale = nullptr;
+    uint32_t*      v_q4 = nullptr;
+    __half*        v_scale = nullptr;
     __nv_bfloat16* idx_k_cache = nullptr;
+    __nv_bfloat16* idx_k_min = nullptr;
+    __nv_bfloat16* idx_k_max = nullptr;
 };
 
 struct MtpWeights {
@@ -332,6 +339,7 @@ struct GpuCtx {
     __nv_bfloat16* table = nullptr;
     int* token_ids = nullptr;
     int slab_size = 48;
+    int slab_cur = 0;
     uint8_t* slab[2]{};
     cudaEvent_t ready[2]{}, used[2]{};
     cudaEvent_t consumed = nullptr;
@@ -400,6 +408,8 @@ struct GpuCtx {
     __nv_bfloat16* d_idx_w = nullptr;
     float*         d_idx_scores = nullptr;
     int32_t*       d_idx_topk = nullptr;
+    int32_t*       d_quest_pages = nullptr;
+    int32_t*       d_quest_cand_ids = nullptr;
     float*         d_attn_split_o = nullptr;
     float*         d_attn_split_ml = nullptr;
 
@@ -724,6 +734,12 @@ struct NcEngine::Impl {
     std::vector<int> mtp_pending_toks;
     bool async_route = false;
     bool fuse_ops = true;
+    bool apto_steal = false;
+    bool reclaim_prefill = false;
+    bool kv_tq4 = false;
+    bool quest_pages = false;
+    int apto_min_cold = 12;
+    float apto_gpu_share = 0.25f;
     float ema_hit_rate = 0.85f;
 
     // Online throughput-maximizing Specter K* cost model (zero VRAM, lossless)
@@ -1755,9 +1771,16 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream);
         }
 
-        nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, live);
+        if (kv_tq4 && c.k_q4) {
+            sm86::tq4::nc_kv_cache_append_tq4(p_k, p_v, c.k_q4, c.k_scale, c.v_q4, c.v_scale, pos_start, T, g.stream, live);
+        } else {
+            nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, live);
+        }
         nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
         nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream, live);
+        if (quest_pages && c.idx_k_min && !live) {
+            sm86::tq4::quest_update_pages(c.idx_k_cache, c.idx_k_min, c.idx_k_max, pos_start, T, g.stream);
+        }
         if(kv_only)return;
 
         const int32_t* sparse_ptr = nullptr;
@@ -1767,13 +1790,23 @@ struct NcEngine::Impl {
             if (!d.has_fused_in) {
                 nc_linear(g.cublas, x_in, d.idx_w_proj, g.d_idx_w, T, g.d_fp8_deq, g.stream);
             }
-            nc_dsa_indexer_topk(g.d_idx_q, p_iw, c.idx_k_cache,
-                                g.d_idx_scores, g.d_idx_topk,
-                                pos_start, T, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk, g.stream, live, capacity, stable);
+            if (quest_pages && c.idx_k_min && !live && (pos_start + T) > sm86::tq4::QUEST_CAND_TOKS) {
+                sm86::tq4::quest_dsa_indexer_topk(g.d_idx_q, p_iw, c.idx_k_cache, c.idx_k_min, c.idx_k_max,
+                                                  g.d_idx_scores, g.d_quest_pages, g.d_quest_cand_ids, g.d_idx_topk,
+                                                  pos_start, T, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk, g.stream);
+            } else {
+                nc_dsa_indexer_topk(g.d_idx_q, p_iw, c.idx_k_cache,
+                                    g.d_idx_scores, g.d_idx_topk,
+                                    pos_start, T, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk, g.stream, live, capacity, stable);
+            }
             sparse_ptr = g.d_idx_topk;
         }
 
-        if(rank>=0 || split_fast) {
+        if (kv_tq4 && c.k_q4) {
+            sm86::tq4::nc_mqa_fast_tq4(p_q, c.k_q4, c.k_scale, c.v_q4, c.v_scale, sparse_ptr, cfg.dsa_topk,
+                g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml, pos_start, T, cfg.n_heads,
+                g.stream, live, rank >= 0 ? 32 : 8);
+        } else if(rank>=0 || split_fast) {
             sm86::nc_mqa_fast_sm86(p_q,c.k_cache,c.v_cache,sparse_ptr,cfg.dsa_topk,
                 g.d_dsa_o,g.d_attn_split_o,g.d_attn_split_ml,pos_start,T,cfg.n_heads,
                 cfg.head_dim,g.stream,live,rank>=0?32:8,nullptr,false);
@@ -2435,6 +2468,11 @@ struct NcEngine::Impl {
                 std::sort(active, active + count);
                 plan.cpu_groups.clear();
                 plan.cpu_groups.reserve(count);
+                std::vector<std::pair<int, CpuExpertGroup>> deque_items;
+                const bool do_apto = apto_steal && !reclaim_prefill && T >= 3 && T <= 4 &&
+                                     count >= apto_min_cold && g.slab[0] != nullptr &&
+                                     g.slab[1] != nullptr && g.slab_size >= 2;
+                if (do_apto) deque_items.reserve(count);
                 int prio_active[512], prio_cnt = 0;
                 for (int h = 0; h < count; ++h) {
                     int e = active[h];
@@ -2451,10 +2489,55 @@ struct NcEngine::Impl {
                             cg.token_idx[j] = b[i + j].first;
                             cg.weight[j] = b[i + j].second;
                         }
-                        plan.cpu_groups.push_back(cg);
+                        if (do_apto) deque_items.push_back({e, cg});
+                        else plan.cpu_groups.push_back(cg);
                     }
                     b.clear();
                 }
+
+                // Stage 4 Apto Deque: sort ascending by token count (left=1-tok CPU, right=multi-tok GPU),
+                // dynamically steal n_gpu experts from the right end onto double-buffered g.slab[buf].
+                int apto_buf = -1;
+                if (do_apto && (int)deque_items.size() >= 6) {
+                    std::stable_sort(deque_items.begin(), deque_items.end(),
+                                     [](const auto& a, const auto& b) { return a.second.count < b.second.count; });
+                    const int total_items = (int)deque_items.size();
+                    const int max_gpu = std::min(g.slab_size, total_items - 4);
+                    const int n_gpu = std::clamp((int)std::lround((float)total_items * apto_gpu_share), 2, std::max(2, max_gpu));
+                    const int n_cpu = total_items - n_gpu;
+                    apto_buf = g.slab_cur;
+                    g.slab_cur ^= 1;
+
+                    // Priority PCIe H2D into g.slab[apto_buf] BEFORE background cache admission
+                    cudaStreamWaitEvent(g.copy_stream, g.used[apto_buf], 0);
+                    sm86::mx::SlabMap smap;
+                    std::fill_n(smap.slot, 512, short(-1));
+                    for (int j = 0; j < n_gpu; ++j) {
+                        int e = deque_items[(size_t)(n_cpu + j)].first;
+                        smap.slot[e] = (short)j;
+                        cudaMemcpyAsync(g.slab[apto_buf] + (size_t)j * eb.total(), m.host_w1_p(e), eb.total(),
+                                        cudaMemcpyHostToDevice, g.copy_stream);
+                    }
+                    cudaEventRecord(g.ready[apto_buf], g.copy_stream);
+#if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
+                    (void)cudaStreamQuery(g.copy_stream);
+#endif
+                    cudaStreamWaitEvent(g.stream, g.ready[apto_buf], 0);
+                    sm86::mx::Pool slab_pool{g.slab[apto_buf], eb.total(), eb.w1_packed,
+                        eb.w1_packed + eb.w1_scale, eb.w1_packed + eb.w1_scale + eb.w2_packed};
+                    sm86::mx::split_slab_add(g.d_latent_in, slab_pool, g.d_topk_ids, g.d_topk_wts, g.mx_work,
+                        g.d_latent_accum, T, cfg.expert_hidden_dim, g.stream, smap, cfg.clamp_scale);
+                    cudaEventRecord(g.used[apto_buf], g.stream);
+#if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
+                    (void)cudaStreamQuery(g.stream);
+#endif
+                    for (int j = 0; j < n_cpu; ++j) plan.cpu_groups.push_back(deque_items[(size_t)j].second);
+                    stats.apto_steals += 1;
+                    stats.apto_experts_gpu += (uint64_t)n_gpu;
+                } else if (do_apto) {
+                    for (auto& it : deque_items) plan.cpu_groups.push_back(it.second);
+                }
+
                 stats.cpu_groups += plan.cpu_groups.size();
                 bool admit = policy && !prefill && cache_budget && admissions.eligible();
                 if (admit) {
@@ -2475,6 +2558,14 @@ struct NcEngine::Impl {
                 auto w0 = profile_split ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 cpu_pool->run_groups(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                      g.route_host->latent, g.h_latent_cpu, T, L, I, cfg.clamp_scale);
+                // Self-adaptive equilibrium feedback: check if PCIe finished before CPU
+                if (apto_buf >= 0) {
+                    if (cudaEventQuery(g.ready[apto_buf]) == cudaSuccess) {
+                        apto_gpu_share = std::min(0.48f, apto_gpu_share + 0.025f);
+                    } else {
+                        apto_gpu_share = std::max(0.12f, apto_gpu_share - 0.035f);
+                    }
+                }
                 if (profile_split) {
                     double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
                     stats.wait_ms += dt;
@@ -2812,6 +2903,19 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     impl_->early_cpu=opts.split_early_cpu;
     impl_->async_route=opts.async_route;
     impl_->fuse_ops=opts.fuse_ops;
+    impl_->apto_steal=opts.apto_steal;
+    impl_->apto_min_cold=std::max(6, opts.apto_min_cold);
+    impl_->reclaim_prefill=opts.reclaim_prefill;
+    if (opts.kv_quant != "bf16" && opts.kv_quant != "tq4") {
+        err = "unknown --kv-quant '" + opts.kv_quant + "' (expected bf16 or tq4)";
+        return false;
+    }
+    impl_->kv_tq4 = (opts.kv_quant == "tq4");
+    impl_->quest_pages = opts.quest_pages;
+    if (impl_->kv_tq4 && cfg_.head_dim != 256) {
+        err = "--kv-quant tq4 requires head_dim=256";
+        return false;
+    }
     impl_->profile_split=opts.split_profile;
     impl_->reclaim=opts.reclaim_prefill;
     impl_->arena={};
@@ -3098,6 +3202,10 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
         if (!(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads, err))) return false;
         if (!(g.d_idx_scores    = g.dev_alloc<float>((size_t)Tmax * (size_t)opts.max_ctx, err))) return false;
         if (!(g.d_idx_topk      = g.dev_alloc<int32_t>((size_t)Tmax * cfg_.dsa_topk, err))) return false;
+        if (opts.quest_pages) {
+            if (!(g.d_quest_pages    = g.dev_alloc<int32_t>((size_t)Tmax * sm86::tq4::QUEST_KEEP_PAGES, err))) return false;
+            if (!(g.d_quest_cand_ids = g.dev_alloc<int32_t>((size_t)Tmax * sm86::tq4::QUEST_CAND_TOKS, err))) return false;
+        }
         if (!(g.d_attn_split_o  = g.dev_alloc<float>((size_t)(rank>=0?24:impl_->split_fast?6:Tmax) * cfg_.n_heads * 8 * cfg_.head_dim, err))) return false;
         if (!(g.d_attn_split_ml = g.dev_alloc<float>((size_t)(rank>=0?24:impl_->split_fast?6:Tmax) * cfg_.n_heads * 8 * 2, err))) return false;
 
@@ -3343,9 +3451,21 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
             } else {
                 if (!impl_->load_dsa(g, bp, cfg_, bw.dsa, err)) return false;
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
-                if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
-                if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+                if (impl_->kv_tq4) {
+                    if (!(dc.k_q4    = g.dev_alloc<uint32_t>((size_t)opts.max_ctx * 32, err))) return false;
+                    if (!(dc.k_scale = g.dev_alloc<__half>((size_t)opts.max_ctx, err))) return false;
+                    if (!(dc.v_q4    = g.dev_alloc<uint32_t>((size_t)opts.max_ctx * 32, err))) return false;
+                    if (!(dc.v_scale = g.dev_alloc<__half>((size_t)opts.max_ctx, err))) return false;
+                } else {
+                    if (!(dc.k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+                    if (!(dc.v_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+                }
                 if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
+                if (impl_->quest_pages) {
+                    const size_t n_pg = ((size_t)opts.max_ctx + sm86::tq4::QUEST_PAGE - 1) / sm86::tq4::QUEST_PAGE;
+                    if (!(dc.idx_k_min = g.dev_alloc<__nv_bfloat16>(n_pg * cfg_.dsa_head_dim, err))) return false;
+                    if (!(dc.idx_k_max = g.dev_alloc<__nv_bfloat16>(n_pg * cfg_.dsa_head_dim, err))) return false;
+                }
             }
 
             if (spec.ffn == FfnKind::DENSE) {
@@ -3405,9 +3525,21 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
             } else {
                 if (!impl_->load_dsa(g, mpref + ".attention", cfg_, bw.dsa, err)) return false;
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
-                if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
-                if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+                if (impl_->kv_tq4) {
+                    if (!(dc.k_q4    = g.dev_alloc<uint32_t>((size_t)opts.max_ctx * 32, err))) return false;
+                    if (!(dc.k_scale = g.dev_alloc<__half>((size_t)opts.max_ctx, err))) return false;
+                    if (!(dc.v_q4    = g.dev_alloc<uint32_t>((size_t)opts.max_ctx * 32, err))) return false;
+                    if (!(dc.v_scale = g.dev_alloc<__half>((size_t)opts.max_ctx, err))) return false;
+                } else {
+                    if (!(dc.k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+                    if (!(dc.v_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+                }
                 if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
+                if (impl_->quest_pages) {
+                    const size_t n_pg = ((size_t)opts.max_ctx + sm86::tq4::QUEST_PAGE - 1) / sm86::tq4::QUEST_PAGE;
+                    if (!(dc.idx_k_min = g.dev_alloc<__nv_bfloat16>(n_pg * cfg_.dsa_head_dim, err))) return false;
+                    if (!(dc.idx_k_max = g.dev_alloc<__nv_bfloat16>(n_pg * cfg_.dsa_head_dim, err))) return false;
+                }
             }
 
             if (spec.ffn == FfnKind::DENSE) {
@@ -3497,9 +3629,25 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
                 if (!impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err)) return false;
                 if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
             }
-            if (!(m.cache.k_cache     = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
-            if (!(m.cache.v_cache     = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+            if (impl_->kv_tq4) {
+                if (!(m.cache.k_q4    = gl.dev_alloc<uint32_t>((size_t)opts.max_ctx * 32, err))) return false;
+                if (!(m.cache.k_scale = gl.dev_alloc<__half>((size_t)opts.max_ctx, err))) return false;
+                if (!(m.cache.v_q4    = gl.dev_alloc<uint32_t>((size_t)opts.max_ctx * 32, err))) return false;
+                if (!(m.cache.v_scale = gl.dev_alloc<__half>((size_t)opts.max_ctx, err))) return false;
+            } else {
+                if (!(m.cache.k_cache = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+                if (!(m.cache.v_cache = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+            }
             if (!(m.cache.idx_k_cache = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
+            if (impl_->quest_pages) {
+                const size_t n_pg = ((size_t)opts.max_ctx + sm86::tq4::QUEST_PAGE - 1) / sm86::tq4::QUEST_PAGE;
+                if (!(m.cache.idx_k_min = gl.dev_alloc<__nv_bfloat16>(n_pg * cfg_.dsa_head_dim, err))) return false;
+                if (!(m.cache.idx_k_max = gl.dev_alloc<__nv_bfloat16>(n_pg * cfg_.dsa_head_dim, err))) return false;
+            }
+            if (!opts.quiet && (impl_->kv_tq4 || impl_->quest_pages)) {
+                std::fprintf(stderr, "[nc] Phase 3 Long-Ctx: kv_quant=%s quest_pages=%d max_ctx=%d\n",
+                             opts.kv_quant.c_str(), (int)impl_->quest_pages, opts.max_ctx);
+            }
             if (!(gl.d_mtp_concat     = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * 2 * H, err))) return false;
             if (!(gl.d_mtp_x          = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
             if (!(gl.d_mtp_res        = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
@@ -3831,6 +3979,7 @@ void NcEngine::reset_state() {
     impl_->mtp_pending_toks.clear();
     impl_->suffix.clear();
     impl_->ema_hit_rate = 0.85f;
+    impl_->apto_gpu_share = 0.25f;
     impl_->specter.reset();
     for (auto& g : impl_->gpus) {
         cudaSetDevice(g.dev_id);

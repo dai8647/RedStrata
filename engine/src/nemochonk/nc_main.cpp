@@ -181,6 +181,10 @@ void print_usage() {
         "  --async-route 0|1      Zero-bubble async route pipeline (overlap split_hot+mixer+shared with route sync)\n"
         "  --specter 0|1          Specter cost-model online dynamic MTP depth K* & floor (default: 0)\n"
         "  --fuse-ops 0|1         Enable B-1 fused wide_write_read_rmsnorm + zero-copy add_rmsnorm (default: 1)\n"
+        "  --apto-steal 0|1       Enable Stage 4 Apto Deque self-adaptive GPU work-stealing (default: 0)\n"
+        "  --apto-min-cold N      Min cold experts on T>=3 to trigger Apto GPU stealing (default: 12)\n"
+        "  --kv-quant MODE        Phase 3 DSA KV format: bf16 (default) or tq4 (TurboQuant 4-bit, 4x smaller KV)\n"
+        "  --quest-pages 0|1      Phase 3 Quest 64-tok page-pruned DSA indexer for >8K long context (default: 0)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --cvec FILE            Project wide residual streams using an NCV1 basis\n"
         "  --cvec-scale F         Multiply per-direction strengths (default: 1.0)\n"
@@ -494,6 +498,10 @@ int main(int argc, char** argv) {
         else if (a == "--async-route") opts.async_route = (std::atoi(nx().c_str()) != 0);
         else if (a == "--specter") opts.specter_depth = (std::atoi(nx().c_str()) != 0);
         else if (a == "--fuse-ops") opts.fuse_ops = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--apto-steal") opts.apto_steal = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--apto-min-cold") opts.apto_min_cold = std::atoi(nx().c_str());
+        else if (a == "--kv-quant") opts.kv_quant = nx();
+        else if (a == "--quest-pages") opts.quest_pages = (std::atoi(nx().c_str()) != 0);
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--cvec") opts.cvec_file = nx();
         else if (a == "--cvec-scale") {
@@ -661,6 +669,10 @@ int main(int argc, char** argv) {
                          (unsigned long long)st.suffix_accepted, (unsigned long long)st.suffix_drafted,
                          100.0 * (double)st.suffix_accepted / std::max<double>(1.0, (double)st.suffix_drafted));
         }
+        if (st.apto_steals > 0) {
+            std::fprintf(stderr, " | Apto: layers=%llu gpu_exp=%llu",
+                         (unsigned long long)st.apto_steals, (unsigned long long)st.apto_experts_gpu);
+        }
         std::fprintf(stderr, "\n");
     }
     if (opts.split_profile && st.mtp_steps > 0) {
@@ -795,6 +807,10 @@ int main(int argc, char** argv) {
                          (unsigned long long)st.suffix_steps,
                          (unsigned long long)st.suffix_accepted, (unsigned long long)st.suffix_drafted,
                          100.0 * (double)st.suffix_accepted / std::max<double>(1.0, (double)st.suffix_drafted));
+        }
+        if (st.apto_steals > 0) {
+            std::fprintf(stderr, " | Apto: layers=%llu gpu_exp=%llu",
+                         (unsigned long long)st.apto_steals, (unsigned long long)st.apto_experts_gpu);
         }
         std::fprintf(stderr, "\n");
     }

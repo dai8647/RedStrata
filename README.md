@@ -194,3 +194,19 @@ Eliminates **152 WDDM launches & transfers per decode step** (`~60,000` per 512 
 | Python Code Refactoring (`temp=0.0`, `floor=0.50`) | 42.34 tok/s | 48.02 tok/s | **51.77 tok/s** (MTP **78.0%**) | **+22.3%** |
 | `--bench --pp 512 --tg 256` Cold Rep 1 | 36.35 tok/s | 38.90 tok/s | **44.67 tok/s** | **+22.9%** |
 | `--bench --pp 512 --tg 256` Warm Rep 2 / 3 | 45.71 / 46.32 | 44.36 / 43.13 | **48.25 / 48.37 tok/s** | **+5.6% / +4.4%** |
+
+
+### Stage 4 + Phase 3: Apto Deque Work-Stealing + TurboQuant-4 KV & Quest DSA (2026-12-19)
+
+- **Stage 4 — Conditional Apto Deque Self-Adaptive Work-Stealing (`--apto-steal 1 --apto-min-cold 10`)**: On decode verification windows (`T=3..4`) with heavy cold misses (`M >= 10`), sorts cold experts ascending by token multiplicity (1-token experts left -> 6-core AVX2 CPU; multi-token shared experts right -> double-buffered `g.slab` via PCIe 3.0 + RDNA3 `split_slab_add`), self-adapting the split ratio per layer via non-blocking `cudaEventQuery(ready)` feedback. **Zero extra VRAM, 100% lossless.**
+- **Phase 3 — TurboQuant-4 KV (`--kv-quant tq4`) + Quest Non-Eviction Page-Pruned DSA Indexer (`--quest-pages 1`)**:
+  - **TurboQuant-4 (ICLR 2026)**: 256-dim orthogonal Rademacher + warp FWHT rotation with 16-level Lloyd-Max optimal Gaussian codebook (`130 B` vs `512 B/tok` = **3.94x KV compression**) + pre-rotated `Q` (`k_rotate_q_tq4`) eliminating 32x redundant warp FWHTs.
+  - **Quest Page-Pruned DSA Indexer (ICML 2024)**: Rollback-exact 64-token page Min/Max upper-bound pruning selecting Top-128 pages (`8,192` candidates, always keeping 16 recent pages) before exact Top-2048 selection at `> 8K` context.
+
+| Workload (`q6all` 95B, RX 7800 XT 16 GB) | Before | **With Apto + TQ4 + Quest** | Gain / VRAM Saved |
+|---|---:|---:|---:|
+| Python Code Refactoring (`16K`, `512 tok`, `t=0.0`) | 51.77 tok/s | **54.63 tok/s** (orig 42.34: **+29.0%**) | **+5.5%**, 0 B VRAM |
+| `--bench --pp 512 --tg 256` Cold Rep 1 / Warm Rep 3 | 44.67 / 48.37 | **45.33 / 51.60 tok/s** | **+1.5% / +6.7%** |
+| Japanese `16K` (`256 tok`, `t=0.0`, BF16 vs TQ4) | 53.15 tok/s (84 slots) | **53.47 tok/s (85 slots)** | **+0.6%**, +1 slot |
+| `64K` ctx (`12.9K` JA NIAH Needle + Code Recall) | 56.4 tok/s (77 slots) | **58.6 tok/s (81 slots)**, **100% NIAH PASS** | **+3.9%**, **-420 MiB (+4 slots)** |
+| `128K` ctx (`--pp 16384 --tg 128`, BF16 vs TQ4+Quest) | 37.95 tok/s (65 slots, 49.6% hit) | **38.95 tok/s (77 slots, 53.5% hit)** | **+2.6%**, **-1.06 GiB (+12 slots/MoE!)** |

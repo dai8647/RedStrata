@@ -589,4 +589,46 @@ inline void slab(const B* x, Pool pool, const int* ids, const float* wt, Work z,
     tc<false,false><<<dim3(I/64,cap),128,0,stream>>>(x,pool,wt,z,I,clamp,0);
     tc<true,false><<<dim3(12,cap),128,0,stream>>>(z.inter,pool,wt,z,I,clamp,0);
 }
+
+// Apto Deque decode work-stealing: run GPU-stolen cold experts from g.slab[buf] (T<=4)
+// using RDNA3 v_dot2_f32_bf16 vecpair and add directly into y (d_latent_accum).
+static __global__ void coalesce_slab_v4(const int* ids, SlabMap map, Tile* dst, int N) {
+    int i = threadIdx.x;
+    __shared__ int keys[40];
+    if (i < N) keys[i] = ids[i];
+    __syncthreads();
+    if (i >= N) return;
+    int e = keys[i];
+    int slot = map.slot[e];
+    if (slot < 0) {
+        dst[i].expert = -1;
+        dst[i].n = 0;
+        return;
+    }
+    int n = 0;
+    dst[i].expert = slot;
+    for (int j = 0; j < N; j++) {
+        if (keys[j] != e) continue;
+        if (j < i) break;
+        dst[i].slot[n++] = j;
+    }
+    dst[i].n = n;
+}
+static __global__ void reduce_slab_add(const float* p, float* y, const int* ids, SlabMap map) {
+    int d = blockIdx.x * 128 + threadIdx.x, t = blockIdx.y;
+    float s = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 10; j++) {
+        if (map.slot[ids[10 * t + j]] >= 0)
+            s += p[(10 * t + j) * 768 + d];
+    }
+    y[t * 768 + d] += s;
+}
+inline void split_slab_add(const B* x, Pool pool, const int* ids, const float* wt, Work z,
+                           float* y, int T, int I, cudaStream_t stream, const SlabMap& map, float clamp) {
+    int N = 10 * T;
+    coalesce_slab_v4<<<1, 64, 0, stream>>>(ids, map, z.tiles, N);
+    vecpair<false, 4>(x, pool, wt, z, I, T, clamp, stream, ids);
+    reduce_slab_add<<<dim3(6, T), 128, 0, stream>>>(z.partial, y, ids, map);
+}
 }
