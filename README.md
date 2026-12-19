@@ -165,3 +165,14 @@ Added three lossless decode optimizations for `strata-nemochonk` on AMD RX 7800 
 | Japanese History (`temp=0.7`, exact speculative sampling) | 40.97 tok/s | **47.86 tok/s** | **+16.8%** |
 | Python Code Refactoring (`temp=0.0`, `--mtp-floor 0.50`) | 42.34 tok/s | **48.02 tok/s** | **+13.4%** |
 | `--bench --pp 512 --tg 256` Cold Rep 1 (`+ --specter 1`) | 36.35 tok/s | **43.61 tok/s** | **+20.0%** |
+
+
+#### Qwen4-35B-A3B-Unbound L3-Resident JA-48K Draft Vocab (`--mtp-draft-vocab`)
+
+Replacing the stock 55,000-token (`60.4 MiB`) draft head with a **49,152-token (`54.0 MiB` Q4_0)** Japanese-protected shortlist (100% kana `5,662` + partial UTF-8 `816` + top-20,098 kanji + top-22,000 ASCII) fits comfortably inside the RX 7800 XT's **64 MiB Infinity Cache (L3)** and adds +6 VRAM expert slots (`4,849 -> 4,855`):
+
+| Qwen4-35B-Unbound (`Q4_K_M-Paired`, 512 tok E2E) | 55K (`60.4 MiB`) | **L3 JA-48K (`54.0 MiB`)** | Gain |
+|---|---:|---:|---:|
+| Japanese History (`temp=0.0`) | 67.96 tok/s | **70.79 tok/s** | **+4.2%** |
+| Japanese History (`temp=0.7`, production) | 79.24 tok/s (chunk2 83.7) | **85.78 tok/s** (chunk2 **96.2 tok/s**) | **+8.3%** |
+| Python Code (`temp=0.0`) | 78.76 tok/s | 78.08 tok/s (chunk2 **85.3**) | parity |

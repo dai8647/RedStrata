@@ -1,16 +1,16 @@
-﻿{
+{
     "_comment":  "Qwen4-35B-A3B-Unbound v1.4 Q4_K_M-Paired production config (Strata q4_lite + RX 7800 XT + Photon + Q5_0 PLE split GGUF).",
-    "exe":  "<STRATA_DIR>/build-hip-fork-gfx1101/strata.exe",
-    "cwd":  "<STRATA_DIR>",
-    "server_cwd":  "<STRATA_REPO>",
-    "pythonpath":  "<STRATA_REPO>/terminal",
+    "exe":  "C:/Users/dai86/Strata/build-hip-fork-gfx1101/strata.exe",
+    "cwd":  "C:/Users/dai86/Strata",
+    "server_cwd":  "C:/Users/dai86/Strata-v0229-main",
+    "pythonpath":  "C:/Users/dai86/Strata-v0229-main/terminal",
     "server_module":  "serve.server",
     "arch":  "qwen4exp_q4_lite",
     "backend":  "hip",
     "gpu":  0,
-    "tokenizer":  "<STRATA_DIR>/packs/qwen4_35b_unbound_q4k/pack/tokenizer",
+    "tokenizer":  "C:/Users/dai86/Strata/packs/qwen4_35b_unbound_q4k/pack/tokenizer",
     "model_name":  "Qwen4-35B-A3B-Unbound-Q4_K_M-Paired",
-    "log":  "<STRATA_DIR>/serve-qwen4-35b-unbound.log",
+    "log":  "C:/Users/dai86/Strata/serve-qwen4-35b-unbound.log",
     "fit_max_tokens":  true,
     "reasoning_budget_tokens":  8192,
     "reasoning_loop_recovery":  "recover",
@@ -25,8 +25,8 @@
                      "penalty_last_n":  64
                  },
     "lib_dirs":  [
-                     "<STRATA_DIR>/build-hip-fork-gfx1101",
-                     "<STRATA_DIR>/build-hip-v0228-0176/rocm/bin"
+                     "C:/Users/dai86/Strata/build-hip-fork-gfx1101",
+                     "C:/Users/dai86/Strata/build-hip-v0228-0176/rocm/bin"
                  ],
     "env":  {
                 "STRATA_GDN_CHUNKED":  "1",
@@ -43,7 +43,7 @@
                 "STRATA_SPEC_COST":  "1",
                 "STRATA_APEX_SPLIT":  "1",
                 "STRATA_LOOKAHEAD":  "1",
-                "STRATA_HIPBLASLT_TUNING":  "<STRATA_DIR>/build-hip-fork-gfx1101/tuning/gfx1101-hipblaslt-100500.txt",
+                "STRATA_HIPBLASLT_TUNING":  "C:/Users/dai86/Strata/build-hip-fork-gfx1101/tuning/gfx1101-hipblaslt-100500.txt",
                 "STRATA_Q8_PACKED":  "0",
                 "STRATA_RDNA3_MMVQ_DPP":  "1",
                 "STRATA_PREFILL_PIPE":  "1",
@@ -51,15 +51,15 @@
             },
     "args":  [
                  "--pack",
-                 "<STRATA_DIR>/packs/qwen4_35b_unbound_q4k/pack",
+                 "C:/Users/dai86/Strata/packs/qwen4_35b_unbound_q4k/pack",
                  "--native",
-                 "<STRATA_DIR>/packs/qwen4_35b_unbound_q4k/qwen4-35b-unbound-q4km-paired-trunk40.gguf",
+                 "C:/Users/dai86/Strata/packs/qwen4_35b_unbound_q4k/qwen4-35b-unbound-q4km-paired-trunk40.gguf",
                  "--native-dense-gguf",
-                 "<STRATA_DIR>/packs/qwen4_35b_unbound_q4k/qwen4-35b-unbound-q4km-paired-trunk40.gguf",
+                 "C:/Users/dai86/Strata/packs/qwen4_35b_unbound_q4k/qwen4-35b-unbound-q4km-paired-trunk40.gguf",
                  "--ple-gguf",
-                 "<MODELS_DIR>/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/Qwen4-35B-A3B-Unbound-Q4_K_M-Paired-00002-of-00002.gguf",
+                 "C:/Users/dai86/.lmstudio/models/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/Qwen4-35B-A3B-Unbound-Q4_K_M-Paired-00002-of-00002.gguf",
                  "--mtp",
-                 "<STRATA_DIR>/packs/qwen4_35b_unbound_q4k/mtp-rt-iq4nl",
+                 "C:/Users/dai86/Strata/packs/qwen4_35b_unbound_q4k/mtp-rt-iq4nl",
                  "--kv",
                  "int8",
                  "--pcie-frac",
@@ -97,12 +97,12 @@
                  "--mtp-q4",
                  "all",
                  "--expert-profile",
-                 "<STRATA_DIR>/packs/qwen4_35b_unbound_q4k/expert-profile-qwen4-35b-unbound.bin",
+                 "C:/Users/dai86/Strata/packs/qwen4_35b_unbound_q4k/expert-profile-qwen4-35b-unbound.bin",
                  "--expert-profile-save",
-                 "<STRATA_DIR>/packs/qwen4_35b_unbound_q4k/expert-profile-qwen4-35b-unbound.bin",
+                 "C:/Users/dai86/Strata/packs/qwen4_35b_unbound_q4k/expert-profile-qwen4-35b-unbound.bin",
                  "--mtp-draft-vocab",
-                 "<STRATA_DIR>/packs/qwen4_35b_unbound_q4k/draft_vocab_ja.bin",
+                 "C:/Users/dai86/Strata/packs/qwen4_35b_unbound_q4k/draft_vocab_ja_48k.bin",
                  "--qsa-photon"
              ],
-    "match_gguf":  "<MODELS_DIR>/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/Qwen4-35B-A3B-Unbound-Q4_K_M-Paired-00001-of-00002.gguf"
+    "match_gguf":  "C:/Users/dai86/.lmstudio/models/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/Qwen4-35B-A3B-Unbound-Q4_K_M-Paired-00001-of-00002.gguf"
 }
