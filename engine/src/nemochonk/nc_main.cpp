@@ -271,8 +271,13 @@ static std::string base64_encode(const std::string& in) {
 int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts& opts) {
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
-                pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
+#ifdef __HIP_PLATFORM_AMD__
+    constexpr const char* kBackendName = "hip";
+#else
+    constexpr const char* kBackendName = "cuda";
+#endif
+    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=%s gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
+                kBackendName, pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
                 pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
     std::printf("READY %d 2\n", opts.max_ctx);
     std::fflush(stdout);
@@ -283,39 +288,57 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
         if (line.empty()) continue;
         if (line == "QUIT" || line == "EXIT") break;
         if (line.rfind("ENC ", 0) == 0) {
-            std::string b64 = line.substr(4);
-            std::string plain = TekkenTokenizer::base64_decode(b64);
-            auto enc_ids = tok_eng.encode_plain(plain);
-            std::printf("IDS");
-            if (!enc_ids.empty()) {
-                std::printf(" ");
-                for (size_t i = 0; i < enc_ids.size(); ++i) {
-                    if (i) std::printf(",");
-                    std::printf("%d", enc_ids[i]);
+            try {
+                std::string b64 = line.substr(4);
+                std::string plain = TekkenTokenizer::base64_decode(b64);
+                auto enc_ids = tok_eng.encode_plain(plain);
+                std::printf("IDS");
+                if (!enc_ids.empty()) {
+                    std::printf(" ");
+                    for (size_t i = 0; i < enc_ids.size(); ++i) {
+                        if (i) std::printf(",");
+                        std::printf("%d", enc_ids[i]);
+                    }
                 }
+                std::printf("\n");
+            } catch (const std::exception& e) {
+                std::printf("ERR enc_failed:%s\n", e.what());
             }
-            std::printf("\n");
             std::fflush(stdout);
             continue;
         }
         if (line.rfind("GEN ", 0) == 0) {
             std::istringstream iss(line.substr(4));
             int max_new = 128;
-            iss >> max_new;
+            if (!(iss >> max_new) || max_new < 1) {
+                std::printf("ERR invalid_max_new\n");
+                std::fflush(stdout);
+                continue;
+            }
             float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
             int top_k = 0;
             bool emit_text = false;
             uint64_t seed = 42;
             std::string tok_csv;
             std::string tok;
-            while (iss >> tok) {
-                if (tok.rfind("temperature=", 0) == 0) temp = std::stof(tok.substr(12));
-                else if (tok.rfind("top_p=", 0) == 0) top_p = std::stof(tok.substr(6));
-                else if (tok.rfind("min_p=", 0) == 0) min_p = std::stof(tok.substr(6));
-                else if (tok.rfind("top_k=", 0) == 0) top_k = std::stoi(tok.substr(6));
-                else if (tok.rfind("seed=", 0) == 0) seed = std::stoull(tok.substr(5));
-                else if (tok.rfind("text=", 0) == 0) emit_text = (tok.substr(5) != "0");
-                else tok_csv = tok;
+            bool bad_param = false;
+            try {
+                while (iss >> tok) {
+                    if (tok.rfind("temperature=", 0) == 0) temp = std::stof(tok.substr(12));
+                    else if (tok.rfind("top_p=", 0) == 0) top_p = std::stof(tok.substr(6));
+                    else if (tok.rfind("min_p=", 0) == 0) min_p = std::stof(tok.substr(6));
+                    else if (tok.rfind("top_k=", 0) == 0) top_k = std::stoi(tok.substr(6));
+                    else if (tok.rfind("seed=", 0) == 0) seed = std::stoull(tok.substr(5));
+                    else if (tok.rfind("text=", 0) == 0) emit_text = (tok.substr(5) != "0");
+                    else tok_csv = tok;
+                }
+            } catch (const std::exception&) {
+                bad_param = true;
+            }
+            if (bad_param) {
+                std::printf("ERR invalid_param\n");
+                std::fflush(stdout);
+                continue;
             }
             auto ids = parse_csv_ints(tok_csv);
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
@@ -350,6 +373,7 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
             };
 
             int gen_cnt = 0;
+            bool had_err = false;
             auto tg0 = std::chrono::steady_clock::now();
             while (gen_cnt < max_new) {
                 emit_tok(next_id);
@@ -364,6 +388,7 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
                     if (!ok_step) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
+                        had_err = true;
                         break;
                     }
                     bool stop = false;
@@ -383,15 +408,18 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
                                             temp > 0.0f ? &logits : nullptr, &next_id, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
+                        had_err = true;
                         break;
                     }
                     if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
                 }
             }
-            auto tg1 = std::chrono::steady_clock::now();
-            double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
-            std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
-            std::fflush(stdout);
+            if (!had_err) {
+                auto tg1 = std::chrono::steady_clock::now();
+                double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+                std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
+                std::fflush(stdout);
+            }
         }
     }
     return 0;

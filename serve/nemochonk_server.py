@@ -6,10 +6,14 @@ Zero third-party dependencies (Python stdlib only). Matches Strata serve.server 
 """
 
 import argparse
+import atexit
 import base64
 import codecs
+import contextlib
+import ctypes
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -17,6 +21,100 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
+
+_WIN_JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
+_WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+
+def _create_win_kill_job() -> Optional[int]:
+    if os.name != "nt":
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateJobObjectW.restype = ctypes.c_void_p
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        hjob = k32.CreateJobObjectW(None, None)
+        if not hjob:
+            return None
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _BASIC_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _EXT_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BASIC_LIMIT),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        info = _EXT_LIMIT()
+        info.BasicLimitInformation.LimitFlags = _WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE
+        k32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        k32.SetInformationJobObject.restype = ctypes.c_int
+        ok = k32.SetInformationJobObject(
+            hjob,
+            _WIN_JOB_OBJECT_EXTENDED_LIMIT_INFO,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            k32.CloseHandle(ctypes.c_void_p(hjob))
+            return None
+        return int(hjob)
+    except Exception:
+        return None
+
+
+def _assign_proc_to_win_job(hjob: Optional[int], proc: subprocess.Popen) -> bool:
+    if os.name != "nt" or not hjob:
+        return False
+    try:
+        handle = getattr(proc, "_handle", None)
+        if not handle:
+            return False
+        k32 = ctypes.windll.kernel32
+        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.AssignProcessToJobObject.restype = ctypes.c_int
+        return bool(k32.AssignProcessToJobObject(ctypes.c_void_p(hjob), ctypes.c_void_p(int(handle))))
+    except Exception:
+        return False
+
+
+def _close_win_handle(handle: Optional[int]) -> None:
+    if os.name != "nt" or not handle:
+        return
+    try:
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:
+        pass
 
 ID_BOS = 1
 ID_EOS = 2
@@ -80,6 +178,8 @@ class NemoChonkEngine:
         self.lock = threading.Lock()
         self._stderr_thread: Optional[threading.Thread] = None
         self._log_fp = None
+        self._win_job: Optional[int] = _create_win_kill_job()
+        self._drain_timeout_sec: float = float(cfg.get("drain_timeout_sec", 15.0))
 
     def _build_cmd_and_env(self) -> Tuple[List[str], Dict[str, str]]:
         raw_args = list(self.cfg.get("args") or [])
@@ -123,14 +223,52 @@ class NemoChonkEngine:
             env[str(k)] = str(v)
         return [self.exe] + args, env
 
+    def _cleanup_proc_only(self) -> None:
+        proc = self.proc
+        self.proc = None
+        self.ready = False
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.write(b"QUIT\n")
+                        proc.stdin.flush()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+
+    def _force_kill_proc(self, proc: Optional[subprocess.Popen]) -> None:
+        if proc is not None and proc.poll() is None:
+            self._log("[nemochonk_server] WARN: drain timeout; terminating engine process for clean restart")
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def start_locked(self) -> None:
+        with self.lock:
+            self.start()
+
     def start(self) -> None:
+        self._cleanup_proc_only()
+        self.load_error = None
         cmd, env = self._build_cmd_and_env()
-        if self.log_path:
+        if self.log_path and self._log_fp is None:
             os.makedirs(os.path.dirname(os.path.abspath(self.log_path)), exist_ok=True)
             self._log_fp = open(self.log_path, "a", encoding="utf-8", errors="replace", buffering=1)
         self._log(f"[nemochonk_server] launching: {' '.join(cmd)}")
 
-        self.proc = subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             cwd=self.cwd,
             env=env,
@@ -139,23 +277,32 @@ class NemoChonkEngine:
             stderr=subprocess.PIPE,
             bufsize=0,
         )
+        self.proc = proc
+        if self._win_job:
+            if not _assign_proc_to_win_job(self._win_job, proc):
+                self._log("[nemochonk_server] WARN: AssignProcessToJobObject failed")
 
-        def _pump_stderr():
-            assert self.proc and self.proc.stderr
-            for raw in self.proc.stderr:
-                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                self._log(line)
+        def _pump_stderr(p: subprocess.Popen):
+            if not p.stderr:
+                return
+            try:
+                for raw in p.stderr:
+                    line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                    self._log(line)
+            except Exception:
+                pass
 
-        self._stderr_thread = threading.Thread(target=_pump_stderr, daemon=True)
+        self._stderr_thread = threading.Thread(target=_pump_stderr, args=(proc,), daemon=True)
         self._stderr_thread.start()
 
-        assert self.proc.stdout
+        assert proc.stdout
         while True:
-            raw = self.proc.stdout.readline()
+            raw = proc.stdout.readline()
             if not raw:
-                rc = self.proc.poll()
+                rc = proc.poll()
                 self.load_error = f"strata-nemochonk exited before READY (rc={rc})"
                 self._log(f"[nemochonk_server] ERROR: {self.load_error}")
+                self._cleanup_proc_only()
                 return
             line = raw.decode("utf-8", errors="replace").strip()
             self._log(f"[engine] {line}")
@@ -201,6 +348,7 @@ class NemoChonkEngine:
         while True:
             raw = self.proc.stdout.readline()
             if not raw:
+                self._cleanup_proc_only()
                 raise RuntimeError("engine closed pipe during ENC")
             line = raw.decode("utf-8", errors="replace").strip()
             if line.startswith("IDS"):
@@ -208,6 +356,8 @@ class NemoChonkEngine:
                 if not rest:
                     return []
                 return [int(x) for x in rest.split(",") if x]
+            if line.startswith("ERR "):
+                raise RuntimeError(f"ENC failed: {line[4:]}")
 
     def build_prompt_ids(self, messages: List[Dict[str, Any]], reasoning_effort: str) -> List[int]:
         ids: List[int] = [ID_BOS]
@@ -269,53 +419,79 @@ class NemoChonkEngine:
         seed: int,
     ):
         assert self.proc and self.proc.stdin and self.proc.stdout
+        proc = self.proc
         csv = ",".join(str(x) for x in prompt_ids)
         cmd = (
             f"GEN {max_tokens} temperature={temp:.4f} top_p={top_p:.4f} "
             f"min_p={min_p:.5f} top_k={top_k} seed={seed} text=1 {csv}\n"
         )
-        self.proc.stdin.write(cmd.encode("ascii"))
-        self.proc.stdin.flush()
+        proc.stdin.write(cmd.encode("ascii"))
+        proc.stdin.flush()
 
         pp_ms = 0.0
         tg_ms = 0.0
-        while True:
-            raw = self.proc.stdout.readline()
-            if not raw:
-                raise RuntimeError("engine closed pipe during GEN")
-            line = raw.decode("utf-8", errors="replace").strip()
-            if line.startswith("PP "):
-                parts = line.split()
-                if len(parts) >= 3:
-                    pp_ms = float(parts[2])
-            elif line.startswith("TOK "):
-                parts = line.split(" ", 2)
-                tid = int(parts[1])
-                piece = base64.b64decode(parts[2]) if len(parts) >= 3 and parts[2] else b""
-                yield ("tok", tid, piece)
-            elif line.startswith("DONE "):
-                parts = line.split()
-                if len(parts) >= 3:
-                    tg_ms = float(parts[2])
-                yield ("done", pp_ms, tg_ms)
-                return
-            elif line.startswith("ERR "):
-                raise RuntimeError(line[4:])
+        finished = False
+        try:
+            while True:
+                raw = proc.stdout.readline()
+                if not raw:
+                    finished = True
+                    self._cleanup_proc_only()
+                    raise RuntimeError("engine closed pipe during GEN")
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line.startswith("PP "):
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        pp_ms = float(parts[2])
+                elif line.startswith("TOK "):
+                    parts = line.split(" ", 2)
+                    tid = int(parts[1])
+                    piece = base64.b64decode(parts[2]) if len(parts) >= 3 and parts[2] else b""
+                    yield ("tok", tid, piece)
+                elif line.startswith("DONE "):
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        tg_ms = float(parts[2])
+                    finished = True
+                    yield ("done", pp_ms, tg_ms)
+                    return
+                elif line.startswith("ERR "):
+                    finished = True
+                    raise RuntimeError(line[4:])
+        finally:
+            if not finished:
+                # Drain remaining TOK lines until DONE/ERR/EOF so stdout never desyncs on client abort or stop-break.
+                timer = threading.Timer(self._drain_timeout_sec, self._force_kill_proc, args=(proc,))
+                timer.daemon = True
+                timer.start()
+                drained_ok = False
+                try:
+                    while proc.stdout:
+                        raw = proc.stdout.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if line.startswith("DONE ") or line.startswith("ERR "):
+                            drained_ok = True
+                            break
+                except Exception:
+                    drained_ok = False
+                finally:
+                    timer.cancel()
+                if not drained_ok:
+                    self._cleanup_proc_only()
 
     def shutdown(self) -> None:
-        if self.proc and self.proc.poll() is None:
-            try:
-                assert self.proc.stdin
-                self.proc.stdin.write(b"QUIT\n")
-                self.proc.stdin.flush()
-                self.proc.wait(timeout=5)
-            except Exception:
-                self.proc.kill()
+        self._cleanup_proc_only()
         if self._log_fp:
             try:
                 self._log_fp.close()
             except Exception:
                 pass
+            self._log_fp = None
+        if self._win_job:
+            _close_win_handle(self._win_job)
+            self._win_job = None
 
 
 def make_handler(engine: NemoChonkEngine):
@@ -387,10 +563,18 @@ def make_handler(engine: NemoChonkEngine):
                 self._send_json(404, {"error": {"message": f"Not found: {path}"}})
                 return
 
-            length = int(self.headers.get("Content-Length", "0") or 0)
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length < 0:
+                    raise ValueError("negative Content-Length")
+            except ValueError as exc:
+                self._send_json(400, {"error": {"message": f"invalid Content-Length: {exc}"}})
+                return
             raw_body = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 req = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(req, dict):
+                    raise ValueError("JSON body must be an object")
             except Exception as exc:
                 self._send_json(400, {"error": {"message": f"invalid JSON: {exc}"}})
                 return
@@ -401,15 +585,21 @@ def make_handler(engine: NemoChonkEngine):
 
             messages = req.get("messages") or []
             stream = bool(req.get("stream", False))
-            max_tokens = req.get("max_completion_tokens") or req.get("max_tokens") or 4096
-            max_tokens = max(1, int(max_tokens))
+            try:
+                max_tokens_raw = req.get("max_completion_tokens")
+                if max_tokens_raw is None:
+                    max_tokens_raw = req.get("max_tokens", 4096)
+                max_tokens = max(1, int(max_tokens_raw))
 
-            samp = engine.sampling
-            temp = float(req["temperature"]) if req.get("temperature") is not None else float(samp.get("temperature", 0.7))
-            top_p = float(req["top_p"]) if req.get("top_p") is not None else float(samp.get("top_p", 0.95))
-            min_p = float(req["min_p"]) if req.get("min_p") is not None else float(samp.get("min_p", 0.01))
-            top_k = int(req["top_k"]) if req.get("top_k") is not None else int(samp.get("top_k", 20))
-            seed = int(req["seed"]) if req.get("seed") is not None else int(time.time_ns() & 0xFFFFFFFF)
+                samp = engine.sampling
+                temp = float(req["temperature"]) if req.get("temperature") is not None else float(samp.get("temperature", 0.7))
+                top_p = float(req["top_p"]) if req.get("top_p") is not None else float(samp.get("top_p", 0.95))
+                min_p = float(req["min_p"]) if req.get("min_p") is not None else float(samp.get("min_p", 0.01))
+                top_k = int(req["top_k"]) if req.get("top_k") is not None else int(samp.get("top_k", 20))
+                seed = int(req["seed"]) if req.get("seed") is not None else int(time.time_ns() & 0xFFFFFFFF)
+            except (TypeError, ValueError) as exc:
+                self._send_json(400, {"error": {"message": f"invalid sampling parameter: {exc}"}})
+                return
 
             effort = req.get("reasoning_effort")
             if effort is None and isinstance(req.get("chat_template_kwargs"), dict):
@@ -430,11 +620,24 @@ def make_handler(engine: NemoChonkEngine):
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
 
+            headers_sent = False
             with engine.lock:
                 try:
                     engine._ensure_alive()
                     prompt_ids = engine.build_prompt_ids(messages, reasoning_effort)
-                    avail = max(1, engine.max_ctx - len(prompt_ids) - 2)
+                    avail = engine.max_ctx - len(prompt_ids) - 2
+                    if avail < 1:
+                        self._send_json(
+                            400,
+                            {
+                                "error": {
+                                    "message": f"prompt length ({len(prompt_ids)}) exceeds context window ({engine.max_ctx})",
+                                    "type": "invalid_request_error",
+                                    "code": "context_length_exceeded",
+                                }
+                            },
+                        )
+                        return
                     if max_tokens > avail:
                         max_tokens = avail
 
@@ -445,6 +648,7 @@ def make_handler(engine: NemoChonkEngine):
                         self.send_header("Connection", "close")
                         self.send_header("Access-Control-Allow-Origin", "*")
                         self.end_headers()
+                        headers_sent = True
 
                         def send_sse(payload: Dict[str, Any]) -> None:
                             chunk = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
@@ -467,23 +671,118 @@ def make_handler(engine: NemoChonkEngine):
                         finish_reason = "length"
                         pp_ms = 0.0
                         tg_ms = 0.0
-                        content_acc = ""
+                        holdback = max((len(s) for s in stop_list), default=0) - 1 if stop_list else 0
+                        pending_content = ""
+                        hit_stop = False
 
-                        for ev in engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed):
-                            if ev[0] == "done":
-                                pp_ms, tg_ms = ev[1], ev[2]
-                                break
-                            _, tid, piece = ev
-                            if tid == ID_EOS:
+                        def emit_content_text(chunk_txt: str) -> bool:
+                            nonlocal pending_content, finish_reason, hit_stop
+                            if not chunk_txt:
+                                return False
+                            if not stop_list:
+                                send_sse(
+                                    {
+                                        "id": cid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": engine.model_name,
+                                        "choices": [{"index": 0, "delta": {"content": chunk_txt}, "finish_reason": None}],
+                                    }
+                                )
+                                return False
+                            pending_content += chunk_txt
+                            earliest = -1
+                            for s in stop_list:
+                                pos = pending_content.find(s)
+                                if pos >= 0 and (earliest < 0 or pos < earliest):
+                                    earliest = pos
+                            if earliest >= 0:
+                                to_emit = pending_content[:earliest]
+                                pending_content = ""
+                                if to_emit:
+                                    send_sse(
+                                        {
+                                            "id": cid,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": engine.model_name,
+                                            "choices": [{"index": 0, "delta": {"content": to_emit}, "finish_reason": None}],
+                                        }
+                                    )
                                 finish_reason = "stop"
-                                continue
-                            comp_tokens += 1
-                            if tid == ID_THINK:
-                                in_think = True
-                                continue
-                            if tid == ID_THINK_END:
-                                tail = dec.decode(b"", final=True)
-                                if tail:
+                                hit_stop = True
+                                return True
+                            if holdback == 0:
+                                to_emit = pending_content
+                                pending_content = ""
+                            elif len(pending_content) > holdback:
+                                to_emit = pending_content[:-holdback]
+                                pending_content = pending_content[-holdback:]
+                            else:
+                                to_emit = ""
+                            if to_emit:
+                                send_sse(
+                                    {
+                                        "id": cid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": engine.model_name,
+                                        "choices": [{"index": 0, "delta": {"content": to_emit}, "finish_reason": None}],
+                                    }
+                                )
+                            return False
+
+                        with contextlib.closing(
+                            engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed)
+                        ) as gen:
+                            for ev in gen:
+                                if ev[0] == "done":
+                                    pp_ms, tg_ms = ev[1], ev[2]
+                                    break
+                                _, tid, piece = ev
+                                if tid == ID_EOS:
+                                    finish_reason = "stop"
+                                    continue
+                                comp_tokens += 1
+                                if tid == ID_THINK:
+                                    in_think = True
+                                    continue
+                                if tid == ID_THINK_END:
+                                    tail = dec.decode(b"", final=True)
+                                    if tail:
+                                        send_sse(
+                                            {
+                                                "id": cid,
+                                                "object": "chat.completion.chunk",
+                                                "created": created,
+                                                "model": engine.model_name,
+                                                "choices": [{"index": 0, "delta": {"reasoning_content": tail}, "finish_reason": None}],
+                                            }
+                                        )
+                                    dec = codecs.getincrementaldecoder("utf-8")("replace")
+                                    in_think = False
+                                    continue
+                                text = dec.decode(piece, final=False)
+                                if not text:
+                                    continue
+                                if in_think:
+                                    send_sse(
+                                        {
+                                            "id": cid,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": engine.model_name,
+                                            "choices": [{"index": 0, "delta": {"reasoning_content": text}, "finish_reason": None}],
+                                        }
+                                    )
+                                else:
+                                    if emit_content_text(text):
+                                        break
+
+                        if not hit_stop:
+                            tail = dec.decode(b"", final=True)
+                            if tail:
+                                if in_think:
                                     send_sse(
                                         {
                                             "id": cid,
@@ -493,39 +792,19 @@ def make_handler(engine: NemoChonkEngine):
                                             "choices": [{"index": 0, "delta": {"reasoning_content": tail}, "finish_reason": None}],
                                         }
                                     )
-                                dec = codecs.getincrementaldecoder("utf-8")("replace")
-                                in_think = False
-                                continue
-                            text = dec.decode(piece, final=False)
-                            if not text:
-                                continue
-                            if not in_think:
-                                content_acc += text
-                            delta = {"reasoning_content": text} if in_think else {"content": text}
-                            send_sse(
-                                {
-                                    "id": cid,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": engine.model_name,
-                                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                                }
-                            )
-                            if not in_think and stop_list and any(s in content_acc for s in stop_list):
-                                finish_reason = "stop"
-
-                        tail = dec.decode(b"", final=True)
-                        if tail:
-                            delta = {"reasoning_content": tail} if in_think else {"content": tail}
-                            send_sse(
-                                {
-                                    "id": cid,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": engine.model_name,
-                                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                                }
-                            )
+                                else:
+                                    emit_content_text(tail)
+                            if not hit_stop and pending_content:
+                                send_sse(
+                                    {
+                                        "id": cid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": engine.model_name,
+                                        "choices": [{"index": 0, "delta": {"content": pending_content}, "finish_reason": None}],
+                                    }
+                                )
+                                pending_content = ""
 
                         tps = (comp_tokens / (tg_ms / 1000.0)) if tg_ms > 0 else 0.0
                         engine._log(
@@ -566,28 +845,31 @@ def make_handler(engine: NemoChonkEngine):
                     pp_ms = 0.0
                     tg_ms = 0.0
 
-                    for ev in engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed):
-                        if ev[0] == "done":
-                            pp_ms, tg_ms = ev[1], ev[2]
-                            break
-                        _, tid, piece = ev
-                        if tid == ID_EOS:
-                            finish_reason = "stop"
-                            continue
-                        comp_tokens += 1
-                        if tid == ID_THINK:
-                            in_think = True
-                            continue
-                        if tid == ID_THINK_END:
-                            tail = dec.decode(b"", final=True)
-                            if tail:
-                                think_buf.append(tail)
-                            dec = codecs.getincrementaldecoder("utf-8")("replace")
-                            in_think = False
-                            continue
-                        text = dec.decode(piece, final=False)
-                        if text:
-                            (think_buf if in_think else content_buf).append(text)
+                    with contextlib.closing(
+                        engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed)
+                    ) as gen:
+                        for ev in gen:
+                            if ev[0] == "done":
+                                pp_ms, tg_ms = ev[1], ev[2]
+                                break
+                            _, tid, piece = ev
+                            if tid == ID_EOS:
+                                finish_reason = "stop"
+                                continue
+                            comp_tokens += 1
+                            if tid == ID_THINK:
+                                in_think = True
+                                continue
+                            if tid == ID_THINK_END:
+                                tail = dec.decode(b"", final=True)
+                                if tail:
+                                    think_buf.append(tail)
+                                dec = codecs.getincrementaldecoder("utf-8")("replace")
+                                in_think = False
+                                continue
+                            text = dec.decode(piece, final=False)
+                            if text:
+                                (think_buf if in_think else content_buf).append(text)
 
                     tail = dec.decode(b"", final=True)
                     if tail:
@@ -631,10 +913,15 @@ def make_handler(engine: NemoChonkEngine):
                             },
                         },
                     )
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+                    engine._log(f"[nemochonk_server] client disconnected: {exc}")
                 except Exception as exc:
                     engine._log(f"[nemochonk_server] ERROR: {exc}")
-                    if not stream:
-                        self._send_json(500, {"error": {"message": str(exc)}})
+                    if not headers_sent:
+                        try:
+                            self._send_json(500, {"error": {"message": str(exc)}})
+                        except Exception:
+                            pass
 
     return Handler
 
@@ -651,10 +938,20 @@ def main() -> int:
         cfg = json.load(f)
 
     engine = NemoChonkEngine(cfg)
-    t_load = threading.Thread(target=engine.start, daemon=True)
+    atexit.register(engine.shutdown)
+    t_load = threading.Thread(target=engine.start_locked, daemon=True)
     t_load.start()
 
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except Exception:
+        pass
+
     engine._log(f"[nemochonk_server] listening on http://{args.host}:{args.port} (loading model...)")
     try:
         httpd.serve_forever()

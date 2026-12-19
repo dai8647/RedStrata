@@ -7,6 +7,10 @@
 #include <thread>
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
+#include <cuda_fp8.h>
+#include "nc_frspec.hpp"
+#include "nc_specter.hpp"
+#include "nc_speculative.hpp"
 #include "nc_tekken.hpp"
 #include "nc_split_policy.hpp"
 
@@ -1184,6 +1188,169 @@ static bool test_live_cache() {
     return ok;
 }
 
+static bool test_fp8_e4m3fn_roundtrip() {
+    bool ok = true;
+    const float vals[] = {0.0f, -0.0f, 1.0f, -1.5f, 0.25f, 16.0f, 448.0f, -448.0f, 1000.0f, 0.001953125f * 3.0f};
+    const float expected[] = {0.0f, -0.0f, 1.0f, -1.5f, 0.25f, 16.0f, 448.0f, -448.0f, 448.0f, 0.001953125f * 3.0f};
+    for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); ++i) {
+        __nv_fp8_e4m3 f8(vals[i]);
+        float rt = static_cast<float>(f8);
+        if (std::fabs(rt - expected[i]) > 1e-4f) {
+            std::fprintf(stderr, "FP8 mismatch[%zu]: in=%g got=%g exp=%g\n", i, vals[i], rt, expected[i]);
+            ok = false;
+        }
+    }
+    std::printf("[PASS/CHECK] FP8 E4M3FN host roundtrip (P1-6) exact=%d\n", int(ok));
+    return ok;
+}
+
+static bool test_mapped_cpu_add_sync() {
+    const int T = 4, L = 768;
+    float *d_accum = nullptr, *h_cpu = nullptr, *d_cpu_mapped = nullptr;
+    __nv_bfloat16 *d_norm_w = nullptr, *d_out = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t done_ev = nullptr;
+    live::check(cudaMalloc(&d_accum, (size_t)T * L * sizeof(float)));
+    live::check(cudaMalloc(&d_norm_w, (size_t)L * sizeof(__nv_bfloat16)));
+    live::check(cudaMalloc(&d_out, (size_t)T * L * sizeof(__nv_bfloat16)));
+    live::check(cudaHostAlloc(&h_cpu, (size_t)T * L * sizeof(float), cudaHostAllocMapped));
+    live::check(cudaHostGetDevicePointer(&d_cpu_mapped, h_cpu, 0));
+    live::check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    live::check(cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming));
+
+    std::vector<__nv_bfloat16> h_w(L, __float2bfloat16(1.0f));
+    live::check(cudaMemcpy(d_norm_w, h_w.data(), (size_t)L * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    std::vector<float> h_acc((size_t)T * L, 1.0f);
+    std::vector<__nv_bfloat16> h_out((size_t)T * L);
+
+    bool ok = true;
+    bool pending = false;
+    for (int iter = 0; iter < 64; ++iter) {
+        if (pending) {
+            live::check(cudaEventSynchronize(done_ev));
+            pending = false;
+        }
+        std::memset(h_cpu, 0, (size_t)T * L * sizeof(float));
+        const float v = (float)((iter % 7) + 1);
+        for (int i = 0; i < T * L; ++i) h_cpu[i] = v;
+        live::check(cudaMemcpyAsync(d_accum, h_acc.data(), (size_t)T * L * sizeof(float), cudaMemcpyHostToDevice, stream));
+        nc_add_rmsnorm_f32_to_bf16(d_accum, d_cpu_mapped, d_norm_w, d_out, T, L, 1e-5f, stream);
+        live::check(cudaEventRecord(done_ev, stream));
+        pending = true;
+    }
+    live::check(cudaEventSynchronize(done_ev));
+    live::check(cudaMemcpy(h_out.data(), d_out, (size_t)T * L * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    // All entries equal (1 + v), so RMSNorm with w=1.0 must produce ~1.0 everywhere.
+    for (int i = 0; i < T * L; ++i) {
+        if (std::fabs(__bfloat162float(h_out[i]) - 1.0f) > 0.02f) { ok = false; break; }
+    }
+    cudaEventDestroy(done_ev);
+    cudaStreamDestroy(stream);
+    cudaFreeHost(h_cpu);
+    cudaFree(d_out);
+    cudaFree(d_norm_w);
+    cudaFree(d_accum);
+    std::printf("[PASS/CHECK] Mapped zero-copy CPU add+rmsnorm event sync (P2-5) exact=%d\n", int(ok));
+    return ok;
+}
+
+static bool test_sample_speculative_row_min_p_zero() {
+    // P1-7 regression check: min_p == 0.0f must NOT clamp to 1e-6f and prune low-prob tokens.
+    std::vector<float> logits(16, -30.0f);
+    logits[0] = 0.0f;
+    logits[7] = -15.0f; // exp(-15) ~ 3.06e-7 < 1e-6: pruned under buggy 1e-6f clamp, kept under min_p=0
+    NcSampleOpts s;
+    s.temp = 1.0f;
+    s.top_p = 1.0f;
+    s.min_p = 0.0f;
+    s.top_k = 0;
+    s.rng_state = 123456789ULL;
+    // With draft_id=0 and logits[7] much larger than other non-zero tokens (-30),
+    // any rejection of draft_id=0 must pick token 7 (not fall back to best_id=0).
+    // Verify with a case where logits[0]=0, logits[7]=-15, and draft_id=-1 vs residual:
+    // Make logits[0]=0.0, logits[1]=0.0? No, test residual directly when p(draft_id=0) < 1:
+    // Use logits[0]=0.0f, logits[7]=-15.0f, all others -100.0f; with min_p=0.0f, cands includes 7.
+    // Force rejection check: set logits[0] = -15.0f, logits[1] = 0.0f -> draft_id = 1, wait:
+    // if draft_id=1 has p_target ~ 1 - 3e-7, rare reject. Instead set temp=1.0, draft_id=0,
+    // logits[0]=0.0f, logits[7]=-14.5f, logits[8]=-14.5f -> ratio exp(-14.5)=5e-7 < 1e-6!
+    // Even cleaner: set logits[0]=0.0f (best), logits[7]=-15.0f, top_k=0, min_p=0.0f,
+    // and check that with draft_id=0 we can compare against min_p=0.5f.
+    // Specifically: set logits[0]=0.0, logits[1]=-14.0 (exp(-14)=8.3e-7 < 1e-6), rest -1000.
+    // On residual sampling (if p_draft < 1) or directly with draft_id=0 and forced rng:
+    // Test with 2-token distribution where p(0)=0.5? No, min_p compares to max_l!
+    // Put max_l at token 0 (=0.0f), token 1 = -0.1f (p~0.47), token 7 = -14.5f (p~2.5e-7 < 1e-6).
+    // With draft_id = -1 we won't hit 7 often, so test top_k=2 vs min_p=0 by checking that
+    // when ONLY token 0 (0.0) and token 7 (-15.0) exist and we set draft_id = 0 with a seed
+    // whose u01 >= 1.0 - 1e-7? Easier: put 50000 copies of -14.5f! Total mass of -14.5f tokens is
+    // 50000 * 5.04e-7 = 0.0252 (2.5%), whereas with buggy 1e-6f clamp ALL 50000 are pruned (0%)!
+    std::vector<float> lg(50001, -14.5f);
+    lg[0] = 0.0f;
+    int non_zero_hits = 0;
+    for (int trial = 0; trial < 400; ++trial) {
+        bool acc = false;
+        int tok = sample_speculative_row(lg.data(), (int)lg.size(), s, -1, acc);
+        if (tok != 0) ++non_zero_hits;
+    }
+    bool ok = (non_zero_hits >= 2); // expected ~10 out of 400; buggy 1e-6f clamp gives strictly 0
+    std::printf("[PASS/CHECK] Speculative sampling min_p=0.0f (P1-7) non_zero_hits=%d/400 ok=%d\n", non_zero_hits, int(ok));
+    return ok;
+}
+
+static bool test_specter_cost_model() {
+    SpecterCostModel sp;
+    bool ok = true;
+    // Warmup must probe K=1 -> K=2 -> K=3 in order
+    ok &= (sp.choose_depth(3, false) == 1);
+    sp.update(2, 1, 1, 0.5, 16.0, false, false, 0.85f, 0.85f);
+    ok &= (sp.choose_depth(3, false) == 2);
+    sp.update(3, 2, 2, 1.0, 18.0, false, false, 0.85f, 0.85f);
+    ok &= (sp.choose_depth(3, false) == 3);
+    sp.update(4, 3, 3, 1.5, 20.0, false, false, 0.85f, 0.85f);
+    // With high acceptance and cheap Vlen=4, K* should prefer 3
+    for (int i = 0; i < 4; ++i) {
+        int k = sp.choose_depth(3, false);
+        sp.update(k + 1, k, k, 0.5 * k, 14.0 + 2.0 * k, false, false, 0.88f, 0.88f);
+    }
+    ok &= (sp.k_star == 3);
+    // Dynamic floor stays within [0.08, 0.55] and respects user_floor
+    float df = sp.dynamic_floor(1, 0.0f);
+    ok &= (df >= 0.08f && df <= 0.55f);
+    ok &= (sp.dynamic_floor(1, 0.60f) >= 0.60f);
+    std::printf("[PASS/CHECK] SpecterCostModel warmup & floor (nc_specter.hpp) exact=%d\n", int(ok));
+    return ok;
+}
+
+static bool test_frspec_ja_protected_vocab() {
+    auto gpt2_encode_bytes = [](const std::string& raw) {
+        int b2u[256];
+        for (int b = 0; b < 256; ++b) b2u[b] = -1;
+        for (int b = 33; b <= 126; ++b) b2u[b] = b;
+        for (int b = 161; b <= 172; ++b) b2u[b] = b;
+        for (int b = 174; b <= 255; ++b) b2u[b] = b;
+        int n = 0;
+        for (int b = 0; b < 256; ++b) if (b2u[b] < 0) b2u[b] = 256 + n++;
+        std::string out;
+        for (unsigned char c : raw) {
+            int cp = b2u[c];
+            if (cp < 0x80) out.push_back((char)cp);
+            else { out.push_back((char)(0xC0 | (cp >> 6))); out.push_back((char)(0x80 | (cp & 0x3F))); }
+        }
+        return out;
+    };
+    const int V = 8192;
+    std::vector<std::string> toks(V, "a");
+    toks[6000] = gpt2_encode_bytes("\xe3\x81\x82"); // Hiragana 'あ'
+    toks[7500] = gpt2_encode_bytes("\xe6\xbc\xa2"); // Kanji '漢'
+    int n_ja = 0, n_part = 0, n_asc = 0;
+    auto sel = build_ja_protected_draft_vocab(toks, V, 2048, n_ja, n_part, n_asc);
+    bool has_6000 = std::binary_search(sel.begin(), sel.end(), 6000);
+    bool has_7500 = std::binary_search(sel.begin(), sel.end(), 7500);
+    bool ok = (sel.size() == 2048 && n_ja >= 2 && has_6000 && has_7500);
+    std::printf("[PASS/CHECK] FR-Spec JA-protected vocab packing (nc_frspec.hpp) size=%zu ja=%d exact=%d\n",
+                sel.size(), n_ja, int(ok));
+    return ok;
+}
+
 int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if(argc==4 && !std::strcmp(argv[1],"--split-live"))
@@ -1192,6 +1359,11 @@ int main(int argc,char** argv) {
         return test_split_refill(argv[2],argv[3]) ? 0 : 1;
     bool ok = true;
     ok &= test_live_cache();
+    ok &= test_fp8_e4m3fn_roundtrip();
+    ok &= test_mapped_cpu_add_sync();
+    ok &= test_sample_speculative_row_min_p_zero();
+    ok &= test_specter_cost_model();
+    ok &= test_frspec_ja_protected_vocab();
     ok &= test_cvec_project();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
