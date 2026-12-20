@@ -15,15 +15,21 @@ enum class ExpertFmt : uint8_t {
     S4_K  = 1, // Strata S4_K (134 B / 256w, fwht64)
     S3_K  = 2, // Strata S3_K (102 B / 256w, fwht64)
     S2_K  = 3, // Strata S2_K (70  B / 256w, fwht64)
+    QTIP3 = 4, // Phase 4 QTIP 3.0bit Bitshift Trellis (L=14/16, K=3, T_seq=256, had128)
 };
 
 // A grouped CPU expert job: ONE expert evaluated across `count` (1..8) tokens in one pass over weight bytes!
 struct CpuExpertGroup {
     ExpertFmt fmt = ExpertFmt::MXFP4;
-    const uint8_t* w1_packed = nullptr;  // MXFP4 w1 or S_K w1 bytes
-    const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for S_K)
-    const uint8_t* w2_packed = nullptr;  // MXFP4 w2 or S_K w2 bytes
-    const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for S_K)
+    const uint8_t* w1_packed = nullptr;  // MXFP4 w1, S_K w1, or QTIP3 w1_trellis bytes
+    const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales, or QTIP3 w1_sv_fp16 (null for S_K)
+    const uint8_t* w2_packed = nullptr;  // MXFP4 w2, S_K w2, or QTIP3 w2_trellis bytes
+    const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales, or QTIP3 w2_sv_fp16 (null for S_K)
+    const float* qtip_su_w1  = nullptr;
+    const float* qtip_su_w2  = nullptr;
+    const float* qtip_lut    = nullptr;
+    int qtip_L_bits          = 14;
+    int qtip_cb              = 3;
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
@@ -53,6 +59,13 @@ void pack_cpu_q8(const float*, CpuQ8*, int) noexcept;
 void dot_cpu_q8(const uint8_t*, const uint8_t*, const CpuQ8* const*, int, int, float*) noexcept;
 void dot_cpu_q8_4rows(const uint8_t*, size_t, const uint8_t*, size_t, const CpuQ8* const*, int, int, float*) noexcept;
 #endif
+void nc_qtip_had128_su_cpu(const float* src, const float* su, float* dst, int K) noexcept;
+void nc_qtip_gemv_scalar_ref(const uint32_t* W_trellis, const uint16_t* sv_fp16,
+                             const float* x_rot, float* out,
+                             int R, int K, int L_bits, int codebook_id, const float* lut) noexcept;
+void nc_qtip_gemv_avx2_4r(const uint32_t* W_trellis, const uint16_t* sv_fp16,
+                          const float* x_rot, float* out,
+                          int R, int K, int L_bits, const float* lut) noexcept;
 
 class CpuMxfp4Pool {
 public:
@@ -109,6 +122,8 @@ private:
 
     // Pre-transformed Q8_1_G64 fwht64 activations for S_K experts [n_tokens * (latent_dim/64)]
     bool has_sk_groups_ = false;
+    bool has_qtip_groups_ = false;
+    std::vector<float> qtip_x_rot_;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
     std::vector<int> grp_inter_off_; // starting slot in inter_buf_ per group
     std::vector<float> inter_buf_;   // [total_group_toks * inter_dim]

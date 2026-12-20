@@ -185,6 +185,10 @@ void print_usage() {
         "  --apto-min-cold N      Min cold experts on T>=3 to trigger Apto GPU stealing (default: 12)\n"
         "  --kv-quant MODE        Phase 3 DSA KV format: bf16 (default) or tq4 (TurboQuant 4-bit, 4x smaller KV)\n"
         "  --quest-pages 0|1      Phase 3 Quest 64-tok page-pruned DSA indexer for >8K long context (default: 0)\n"
+        "  --expert-quant MODE    Phase 4 MoE expert format: mxfp4 (default), qtip3_vram_mxfp4_ram (Hybrid), qtip3\n"
+        "  --qtip-sidecar FILE    Path to .ncqtip (NCQTIP01) sidecar file for --expert-quant\n"
+        "  --eval-ppl FILE        Compute teacher-forced NLL/PPL on raw text file\n"
+        "  --eval-logits-out FILE Dump per-token top-512 (id, logprob) binary for exact KL divergence\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --cvec FILE            Project wide residual streams using an NCV1 basis\n"
         "  --cvec-scale F         Multiply per-direction strengths (default: 1.0)\n"
@@ -430,6 +434,7 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv;
+    std::string eval_ppl_file, eval_logits_out;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -530,6 +535,10 @@ int main(int argc, char** argv) {
         else if (a == "--apto-min-cold") opts.apto_min_cold = std::atoi(nx().c_str());
         else if (a == "--kv-quant") opts.kv_quant = nx();
         else if (a == "--quest-pages") opts.quest_pages = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--expert-quant") opts.expert_quant = nx();
+        else if (a == "--qtip-sidecar") opts.qtip_sidecar = nx();
+        else if (a == "--eval-ppl") eval_ppl_file = nx();
+        else if (a == "--eval-logits-out") eval_logits_out = nx();
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--cvec") opts.cvec_file = nx();
         else if (a == "--cvec-scale") {
@@ -715,6 +724,65 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             }
         }
+        return 0;
+    }
+
+    if (!eval_ppl_file.empty()) {
+        std::ifstream ifs(eval_ppl_file, std::ios::binary);
+        if (!ifs) { std::fprintf(stderr, "ERROR: cannot open %s\n", eval_ppl_file.c_str()); return 1; }
+        std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        std::vector<int> ids;
+        ids.push_back(TekkenTokenizer::ID_BOS);
+        auto enc = tok.encode_plain(text);
+        ids.insert(ids.end(), enc.begin(), enc.end());
+        const int N = (int)ids.size();
+        if (N < 4) { std::fprintf(stderr, "ERROR: eval text too short (%d toks)\n", N); return 1; }
+        std::ofstream lout;
+        if (!eval_logits_out.empty()) {
+            lout.open(eval_logits_out, std::ios::binary);
+            int32_t hdr[2] = {N - 1, 512};
+            lout.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        }
+        double nll_sum = 0.0;
+        int n_eval = 0, top1_hits = 0;
+        std::vector<float> logits;
+        int pred = 0;
+        std::vector<std::pair<float, int>> topk;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < N - 1; ++i) {
+            if (!eng.forward_tokens(&ids[i], 1, true, &logits, &pred, err)) {
+                std::fprintf(stderr, "ERROR in eval_ppl at pos %d: %s\n", i, err.c_str());
+                return 1;
+            }
+            const int V = (int)logits.size();
+            float max_l = logits[0];
+            for (int v = 1; v < V; ++v) if (logits[(size_t)v] > max_l) max_l = logits[(size_t)v];
+            double sum_exp = 0.0;
+            for (int v = 0; v < V; ++v) sum_exp += std::exp((double)(logits[(size_t)v] - max_l));
+            double lse = (double)max_l + std::log(sum_exp);
+            int tgt = ids[i + 1];
+            double lp = (double)logits[(size_t)tgt] - lse;
+            nll_sum += -lp;
+            ++n_eval;
+            if (pred == tgt) ++top1_hits;
+            if (lout.is_open()) {
+                topk.resize((size_t)V);
+                for (int v = 0; v < V; ++v) topk[(size_t)v] = {logits[(size_t)v], v};
+                std::partial_sort(topk.begin(), topk.begin() + 512, topk.end(),
+                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                for (int k = 0; k < 512; ++k) {
+                    int32_t id_k = topk[(size_t)k].second;
+                    float lp_k = static_cast<float>((double)topk[(size_t)k].first - lse);
+                    lout.write(reinterpret_cast<const char*>(&id_k), 4);
+                    lout.write(reinterpret_cast<const char*>(&lp_k), 4);
+                }
+            }
+        }
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        double mean_nll = nll_sum / n_eval;
+        double ppl = std::exp(mean_nll);
+        std::printf("[eval-ppl] tokens=%d nll=%.6f ppl=%.4f top1=%.2f%% time=%.2fs (%.2f tok/s)\n",
+                    n_eval, mean_nll, ppl, 100.0 * top1_hits / n_eval, dt, n_eval / dt);
         return 0;
     }
 

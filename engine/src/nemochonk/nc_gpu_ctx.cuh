@@ -71,9 +71,36 @@ struct MoeLayerWeights {
     std::vector<HostExpertSlice> slices; // size 512
     bool pinned_mxfp4_no_host = false;
 
-    // GPU VRAM resident pool for MXFP4 experts (each slot = eb.total() bytes)
+    // GPU VRAM resident pool for MXFP4 or QTIP3 experts (each slot = vram_expert_bytes(eb))
     uint8_t* d_expert_pool = nullptr;
     int vram_slots = 0;
+
+    // Phase 4 QTIP 3.0bit per-layer state (opt-in via --expert-quant + --qtip-sidecar)
+    int moe_ordinal = -1;
+    bool use_qtip_vram = false;
+    bool use_qtip_cpu = false;
+    QtipExpertLayout qtip_lay{};
+    int qtip_L_bits = 14;
+    int qtip_codebook_id = 3;
+    float* d_qtip_su_w1 = nullptr;
+    float* d_qtip_su_w2 = nullptr;
+    uint16_t* d_qtip_lut_bf16 = nullptr;
+    std::vector<float> h_qtip_su_w1;
+    std::vector<float> h_qtip_su_w2;
+    const float* h_qtip_lut_f32 = nullptr;
+    std::unique_ptr<uint8_t[]> qtip_host_shadow;
+    size_t qtip_host_shadow_bytes = 0;
+    bool qtip_registered = false;
+
+    size_t vram_expert_bytes(const ExpertBytes& eb) const noexcept {
+        return use_qtip_vram ? qtip_lay.total() : eb.total();
+    }
+    const uint8_t* vram_promo_src(int e) const noexcept {
+        return use_qtip_vram ? (qtip_host_shadow.get() + (size_t)e * qtip_lay.total()) : host_w1_p(e);
+    }
+    uint8_t* gpu_slot_ptr(int slot, const ExpertBytes& eb) const noexcept {
+        return d_expert_pool + (size_t)slot * vram_expert_bytes(eb);
+    }
 
     // Asymmetric Peer GPU VRAM resident pool (when --peer-device >= 0)
     uint8_t* d_peer_expert_pool = nullptr;
@@ -221,6 +248,8 @@ struct GpuCtx {
     bool cpu_add_pending = false;
     std::map<int,cudaGraphExec_t> segments;
     sm86::mx::Work mx_work{};
+    sm86::qtip::QtipWork qtip_work{};
+    uint16_t* d_qtip_lut_bf16 = nullptr;
     std::vector<void*> allocs;
 
     // Reusable scratch for FP8->BF16 dequant (sm_80+) OR Turing sm_75 BF16->FP16 TC prefill fallback

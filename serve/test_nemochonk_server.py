@@ -69,6 +69,39 @@ for raw in sys.stdin:
             sys.stdout.write("ERR mock_gen_error\n")
             sys.stdout.flush()
             continue
+        elif seed == 555:
+            # Emit [THINK]plan[/THINK][TOOL_CALLS]get_weather[ARGS]{"city":"Tokyo"}
+            seq = [
+                (34, b""),
+                (301, b"plan"),
+                (35, b""),
+                (9, b""),
+                (302, b"get_"),
+                (303, b"weather"),
+                (32, b""),
+                (304, b'{"city":'),
+                (305, b'"Tokyo"}'),
+                (2, b""),
+            ]
+            for tid, raw_b in seq:
+                b = base64.b64encode(raw_b).decode("ascii") if raw_b else ""
+                sys.stdout.write(f"TOK {tid} {b}\n")
+            sys.stdout.write(f"DONE {len(seq)} 5.00\n")
+            sys.stdout.flush()
+            continue
+        elif seed == 666:
+            # Parallel tool calls: read_file + list_dir
+            seq = [
+                (9, b""), (301, b"read_file"), (32, b""), (302, b'{"path":"a.py"}'),
+                (9, b""), (303, b"list_dir"), (32, b""), (304, b'{"path":"."}'),
+                (2, b""),
+            ]
+            for tid, raw_b in seq:
+                b = base64.b64encode(raw_b).decode("ascii") if raw_b else ""
+                sys.stdout.write(f"TOK {tid} {b}\n")
+            sys.stdout.write(f"DONE {len(seq)} 5.00\n")
+            sys.stdout.flush()
+            continue
         else:
             tokens = ["FRESH_", "OK"]
         for i, tok in enumerate(tokens):
@@ -247,6 +280,135 @@ class TestNemoChonkServer(unittest.TestCase):
         })
         self.assertEqual(status2, 200)
         self.assertEqual(json.loads(data2)["choices"][0]["message"]["content"], "FRESH_OK")
+
+    def test_tool_calls_nonstream_single_and_parallel(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather by city",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ]
+        status, data = self._post({
+            "messages": [{"role": "user", "content": "Tokyo weather?"}],
+            "tools": tools,
+            "stream": False,
+            "seed": 555,
+        })
+        self.assertEqual(status, 200)
+        obj = json.loads(data.decode("utf-8"))
+        ch = obj["choices"][0]
+        self.assertEqual(ch["finish_reason"], "tool_calls")
+        msg = ch["message"]
+        self.assertIsNone(msg["content"])
+        self.assertEqual(msg["reasoning_content"], "plan")
+        self.assertEqual(len(msg["tool_calls"]), 1)
+        tc = msg["tool_calls"][0]
+        self.assertEqual(tc["type"], "function")
+        self.assertTrue(tc["id"].startswith("call_"))
+        self.assertEqual(tc["function"]["name"], "get_weather")
+        self.assertEqual(json.loads(tc["function"]["arguments"]), {"city": "Tokyo"})
+
+        # Parallel tool calls
+        status2, data2 = self._post({
+            "messages": [{"role": "user", "content": "read & list"}],
+            "tools": tools,
+            "stream": False,
+            "seed": 666,
+        })
+        self.assertEqual(status2, 200)
+        obj2 = json.loads(data2.decode("utf-8"))
+        tcs = obj2["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(obj2["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual([c["function"]["name"] for c in tcs], ["read_file", "list_dir"])
+        self.assertEqual(json.loads(tcs[0]["function"]["arguments"]), {"path": "a.py"})
+        self.assertEqual(json.loads(tcs[1]["function"]["arguments"]), {"path": "."})
+
+    def test_tool_calls_streaming_sse_single_and_parallel(self):
+        status, data = self._post({
+            "messages": [{"role": "user", "content": "stream parallel"}],
+            "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {}}}],
+            "stream": True,
+            "seed": 666,
+        })
+        self.assertEqual(status, 200)
+        assembled = {}
+        finish_reason = None
+        for line in data.decode("utf-8").splitlines():
+            if not line.startswith("data: ") or line == "data: [DONE]":
+                continue
+            ev = json.loads(line[6:])
+            ch = ev["choices"][0]
+            if ch.get("finish_reason") is not None:
+                finish_reason = ch["finish_reason"]
+            for tc in ch.get("delta", {}).get("tool_calls", []):
+                idx = tc["index"]
+                ent = assembled.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                if "id" in tc:
+                    ent["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if "name" in fn:
+                    ent["name"] += fn["name"]
+                if "arguments" in fn:
+                    ent["arguments"] += fn["arguments"]
+        self.assertEqual(finish_reason, "tool_calls")
+        self.assertEqual(len(assembled), 2)
+        self.assertEqual(assembled[0]["name"], "read_file")
+        self.assertEqual(json.loads(assembled[0]["arguments"]), {"path": "a.py"})
+        self.assertEqual(assembled[1]["name"], "list_dir")
+        self.assertEqual(json.loads(assembled[1]["arguments"]), {"path": "."})
+
+    def test_prompt_ids_tool_ordering_and_models_meta(self):
+        # Verify Tekken v15 special token ordering for tools + assistant tool_calls + out-of-order tool results
+        with self.engine.lock:
+            ids = self.engine.build_prompt_ids(
+                messages=[
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "u"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "fn1", "arguments": "{}"}},
+                            {"id": "c2", "type": "function", "function": {"name": "fn2", "arguments": "{}"}},
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "c2", "content": "res2"},
+                    {"role": "tool", "tool_call_id": "c1", "content": "res1"},
+                ],
+                reasoning_effort="low",
+                tools=[{"type": "function", "function": {"name": "fn1", "description": "d", "parameters": {}}}],
+            )
+        self.assertIn(ns.ID_AVAILABLE_TOOLS, ids)
+        self.assertIn(ns.ID_AVAILABLE_TOOLS_END, ids)
+        self.assertEqual(ids.count(ns.ID_TOOL_CALLS), 2)
+        self.assertEqual(ids.count(ns.ID_ARGS), 2)
+        self.assertEqual(ids.count(ns.ID_TOOL_RESULTS), 2)
+        self.assertEqual(ids.count(ns.ID_TOOL_RESULTS_END), 2)
+        # Must end directly at [/TOOL_RESULTS] (no trailing [INST][/INST])
+        self.assertEqual(ids[-1], ns.ID_TOOL_RESULTS_END)
+
+        # tool_choice="none" must omit [AVAILABLE_TOOLS]
+        with self.engine.lock:
+            ids_none = self.engine.build_prompt_ids(
+                messages=[{"role": "user", "content": "u"}],
+                reasoning_effort="low",
+                tools=[{"type": "function", "function": {"name": "fn1", "parameters": {}}}],
+                tool_choice="none",
+            )
+        self.assertNotIn(ns.ID_AVAILABLE_TOOLS, ids_none)
+
+        # /v1/models must expose meta.n_ctx for LlamaDock reuse check
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/v1/models")
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(body["data"][0]["meta"]["n_ctx"], 64)
 
 
 if __name__ == "__main__":

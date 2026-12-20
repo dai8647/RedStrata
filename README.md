@@ -210,3 +210,23 @@ Eliminates **152 WDDM launches & transfers per decode step** (`~60,000` per 512 
 | Japanese `16K` (`256 tok`, `t=0.0`, BF16 vs TQ4) | 53.15 tok/s (84 slots) | **53.47 tok/s (85 slots)** | **+0.6%**, +1 slot |
 | `64K` ctx (`12.9K` JA NIAH Needle + Code Recall) | 56.4 tok/s (77 slots) | **58.6 tok/s (81 slots)**, **100% NIAH PASS** | **+3.9%**, **-420 MiB (+4 slots)** |
 | `128K` ctx (`--pp 16384 --tg 128`, BF16 vs TQ4+Quest) | 37.95 tok/s (65 slots, 49.6% hit) | **38.95 tok/s (77 slots, 53.5% hit)** | **+2.6%**, **-1.06 GiB (+12 slots/MoE!)** |
+
+
+
+### Phase 4: QTIP 3.0bit Bitshift Trellis Hybrid (`VRAM=QTIP3 / RAM=MXFP4`) + Native Tekken v15 Tool Calling (2026-12-20)
+
+- **QTIP 3.0bit Hybrid (`--expert-quant qtip3_vram_mxfp4_ram --qtip-sidecar ...QTIP3-L14.ncqtip`)**:
+  - Offline RX 7800 XT 64 KiB LDS FP16 Bitshift Trellis Viterbi encoder (`L=14, K=3, V=1, T_seq=256`, `HYB_Q8` 256-entry exact Gaussian quantile LUT, one-sided `had128` + Block-Schur LDLQ `sigma_reg=1.50` + orthogonal Output Gain Correction) compresses all 29 MoE layers (14,848 experts) from `4.25 bpw` (`3.188 MiB/exp`) to `3.012 bpw` (`2.259 MiB/exp`, **-29.1%**).
+  - **RDNA3 GPU (`nc_qtip_sm86.cuh`)**: 512 B LDS BF16 LUT + native `v_dot2_f32_bf16` + zero-LDS Wave32 `had128` runs **`T=4` MTP-3 verify 2.0× faster than MXFP4** (`316.2 µs` vs `629.6 µs`, `cos=0.999985`), including `slab_qtip` (`--stage-min 16 --cache-warm 64`) and `split_slab_add_qtip` (`--apto-steal 1`).
+  - **Hybrid Pivot (`VRAM=QTIP3 / RAM=MXFP4`)**: Ryzen 5 5500 AVX2 `dot_q8_4r` already saturates DDR4-2666 at `38.25 GB/s` (`87.4 µs/exp`), whereas AVX2 QTIP3 is ALU-bound (`12.96×`). Keeping cold experts in native MXFP4 on RAM (`non-pinned`) while storing QTIP 3.0bit in VRAM expands VRAM resident slots by **+45.9%** (`85 -> 124/512`, `8.29 GiB` VRAM, `--vram-reserve-gb 3.0`, no `hipGraph`), lifts VRAM hit rate `+11.9 pt` (`63.1% -> 75.0%`), and keeps 29-layer held-out quality well inside gate (**`dPPL = +1.55%`**, **`KL = 0.00920`**, `97.1%` Top-1 agreement).
+- **Native Tekken v15 OpenAI Tool Calling (`serve/nemochonk_server.py`)**:
+  - Full `tools`, `tool_choice` (`auto`/`none`/named), `response_format.json_schema`, single & parallel `tool_calls`, `role="tool"` `[TOOL_RESULTS]` formatting, SSE streaming (`delta.tool_calls` + `finish_reason="tool_calls"`), and `meta.n_ctx` in `/v1/models` (8/8 unit tests + 10/10 live schema-exact tool calls, 0 JSON errors).
+- **Verification**: `nc_unit_test.exe` **30/30 PASS** (29 existing + QTIP `had128`/AVX2/`.ncqtip` roundtrip).
+
+| Workload (`q6all` 95B, RX 7800 XT 16 GB, `--vram-reserve-gb 3.0`) | MXFP4 Baseline (`85/512`) | **QTIP3 29L Hybrid (`124/512`)** | Gain / Quality |
+|---|---:|---:|---|
+| VRAM Resident Experts (`--draft-slots 256`) | `2,636 / 14,848` (`8.30 GiB`) | **`3,728 / 14,848` (`8.29 GiB`)** | **+45.9% slots/MoE**, 0 B extra VRAM |
+| `--eval-ppl` (313 held-out JA+EN+Code tok, `T=1`) | `5.1787` (`21.78 tok/s`) | **`5.2592` (`24.66 tok/s`)** | **+13.2%**, `dPPL=+1.55%`, **`KL=0.00920`** |
+| `--bench --pp 512` (warm Rep 2) | `131.43 tok/s` | **`157.63 tok/s`** | **+19.9%** |
+| `--bench --tg 256` (warm Rep 2, VRAM hit / MTP acc) | `50.18 tok/s` (`63.1%` / `72.8%`) | **`53.79 tok/s` (`75.0%` / `75.5%`)** | **+7.2%** (`+11.9 pt` hit, `+2.7 pt` MTP) |
+| HTTP E2E Tekken v15 Tool Calling (Turn 1 / Turn 2) | `41.38` / `45.66 tok/s` | **`50.88` / `51.53 tok/s`** | **+23.0% / +12.9%**, 10/10 JSON-exact |

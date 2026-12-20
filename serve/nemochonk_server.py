@@ -120,12 +120,76 @@ ID_BOS = 1
 ID_EOS = 2
 ID_INST = 3
 ID_INST_END = 4
+ID_AVAILABLE_TOOLS = 5
+ID_AVAILABLE_TOOLS_END = 6
+ID_TOOL_RESULTS = 7
+ID_TOOL_RESULTS_END = 8
+ID_TOOL_CALLS = 9
 ID_SYS = 17
 ID_SYS_END = 18
+ID_ARGS = 32
+ID_CALL_ID = 33
 ID_THINK = 34
 ID_THINK_END = 35
 ID_SETTINGS = 36
 ID_SETTINGS_END = 37
+
+
+def _normalize_tools(tools: Any, tool_choice: Any = None) -> List[Dict[str, Any]]:
+    if not tools or not isinstance(tools, list):
+        return []
+    if isinstance(tool_choice, str) and tool_choice.strip().lower() == "none":
+        return []
+    forced_name: Optional[str] = None
+    if isinstance(tool_choice, dict):
+        tc_type = str(tool_choice.get("type") or "").strip().lower()
+        if tc_type == "none":
+            return []
+        if tc_type == "function" and isinstance(tool_choice.get("function"), dict):
+            fn_name = tool_choice["function"].get("name")
+            if isinstance(fn_name, str) and fn_name.strip():
+                forced_name = fn_name.strip()
+        elif isinstance(tool_choice.get("name"), str) and tool_choice["name"].strip():
+            forced_name = tool_choice["name"].strip()
+
+    normalized: List[Dict[str, Any]] = []
+    for item in tools:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = fn.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        spec: Dict[str, Any] = {
+            "name": name.strip(),
+            "description": str(fn.get("description") or ""),
+            "parameters": fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {},
+        }
+        normalized.append({"type": "function", "function": spec})
+
+    if forced_name:
+        matched = [t for t in normalized if t["function"]["name"] == forced_name]
+        if matched:
+            return matched
+    return normalized
+
+
+def _make_tool_call_id(raw_id: str = "") -> str:
+    cleaned = raw_id.strip()
+    if cleaned:
+        return cleaned
+    return f"call_{uuid.uuid4().hex[:9]}"
+
+
+def _extract_json_schema(req: Dict[str, Any]) -> Any:
+    rf = req.get("response_format")
+    if isinstance(rf, dict) and rf.get("type") == "json_schema":
+        js = rf.get("json_schema")
+        if isinstance(js, dict) and "schema" in js:
+            return js["schema"]
+        if js is not None:
+            return js
+    return None
 
 
 def _normalize_reasoning_effort(raw: Any) -> str:
@@ -359,51 +423,171 @@ class NemoChonkEngine:
             if line.startswith("ERR "):
                 raise RuntimeError(f"ENC failed: {line[4:]}")
 
-    def build_prompt_ids(self, messages: List[Dict[str, Any]], reasoning_effort: str) -> List[int]:
+    def build_prompt_ids(
+        self,
+        messages: List[Dict[str, Any]],
+        reasoning_effort: str,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Any = None,
+        json_schema: Any = None,
+    ) -> List[int]:
         ids: List[int] = [ID_BOS]
-        sys_parts: List[str] = []
-        turns: List[Dict[str, Any]] = []
+        tool_specs = _normalize_tools(tools, tool_choice)
+        emitted_header = False
+
+        def emit_tools_and_settings() -> None:
+            nonlocal emitted_header
+            if emitted_header:
+                return
+            emitted_header = True
+            if tool_specs:
+                ids.append(ID_AVAILABLE_TOOLS)
+                ids.extend(self.encode_plain(json.dumps(tool_specs, ensure_ascii=False)))
+                ids.append(ID_AVAILABLE_TOOLS_END)
+            if (reasoning_effort and reasoning_effort != "none") or json_schema is not None:
+                settings: Dict[str, Any] = {}
+                if json_schema is not None:
+                    settings["json_schema"] = json_schema
+                eff = reasoning_effort if (reasoning_effort and reasoning_effort != "none") else "low"
+                settings["reasoning_effort"] = eff
+                ids.append(ID_SETTINGS)
+                ids.extend(self.encode_plain(json.dumps(settings, ensure_ascii=False)))
+                ids.append(ID_SETTINGS_END)
+
+        # Render multi-turn Mistral 5 / Tekken v15 conversation faithfully to GGUF chat_template
+        norm_msgs: List[Dict[str, Any]] = []
         for m in messages:
+            if not isinstance(m, dict):
+                continue
             role = (m.get("role") or "user").lower()
-            text = _flatten_content(m.get("content"))
-            if role in ("system", "developer"):
-                if text:
-                    sys_parts.append(text)
-            else:
-                turns.append({"role": role, "content": text})
+            if role == "developer":
+                role = "system"
+            norm_msgs.append({"role": role, "raw": m})
 
-        if sys_parts:
-            ids.append(ID_SYS)
-            ids.extend(self.encode_plain("\n\n".join(sys_parts)))
-            ids.append(ID_SYS_END)
-
-        if reasoning_effort and reasoning_effort != "none":
-            ids.append(ID_SETTINGS)
-            ids.extend(self.encode_plain(json.dumps({"reasoning_effort": reasoning_effort})))
-            ids.append(ID_SETTINGS_END)
-
-        # Render multi-turn Mistral v15 conversation
+        last_calls: List[Dict[str, Any]] = []
         idx = 0
-        while idx < len(turns):
-            role = turns[idx]["role"]
-            text = turns[idx]["content"]
-            if role in ("user", "tool"):
-                # Merge consecutive user/tool messages into one [INST]...[/INST]
-                chunks = [text]
-                while idx + 1 < len(turns) and turns[idx + 1]["role"] in ("user", "tool"):
-                    idx += 1
-                    chunks.append(turns[idx]["content"])
-                ids.append(ID_INST)
-                ids.extend(self.encode_plain("\n\n".join(c for c in chunks if c)))
-                ids.append(ID_INST_END)
-            elif role == "assistant":
+        while idx < len(norm_msgs):
+            role = norm_msgs[idx]["role"]
+            m = norm_msgs[idx]["raw"]
+
+            if role == "system":
+                text = _flatten_content(m.get("content"))
                 if text:
+                    ids.append(ID_SYS)
                     ids.extend(self.encode_plain(text))
-                ids.append(ID_EOS)
+                    ids.append(ID_SYS_END)
+                idx += 1
+                continue
+
+            if role == "user":
+                emit_tools_and_settings()
+                chunks: List[str] = []
+                while idx < len(norm_msgs) and norm_msgs[idx]["role"] == "user":
+                    t = _flatten_content(norm_msgs[idx]["raw"].get("content"))
+                    if t:
+                        chunks.append(t)
+                    idx += 1
+                ids.append(ID_INST)
+                if chunks:
+                    ids.extend(self.encode_plain("\n\n".join(chunks)))
+                ids.append(ID_INST_END)
+                continue
+
+            if role == "assistant":
+                emit_tools_and_settings()
+                group_calls: List[Dict[str, Any]] = []
+                prefix_flag = False
+                while idx < len(norm_msgs) and norm_msgs[idx]["role"] == "assistant":
+                    am = norm_msgs[idx]["raw"]
+                    rc = am.get("reasoning_content")
+                    if isinstance(rc, str) and rc:
+                        ids.append(ID_THINK)
+                        ids.extend(self.encode_plain(rc))
+                        ids.append(ID_THINK_END)
+                    content_val = am.get("content")
+                    if isinstance(content_val, list):
+                        for part in content_val:
+                            if isinstance(part, dict) and part.get("type") == "thinking":
+                                ttxt = str(part.get("thinking") or "")
+                                ids.append(ID_THINK)
+                                if ttxt:
+                                    ids.extend(self.encode_plain(ttxt))
+                                if part.get("closed", True):
+                                    ids.append(ID_THINK_END)
+                            elif isinstance(part, dict) and part.get("type") == "text":
+                                ptxt = str(part.get("text") or "")
+                                if ptxt:
+                                    ids.extend(self.encode_plain(ptxt))
+                            elif isinstance(part, str) and part:
+                                ids.extend(self.encode_plain(part))
+                    else:
+                        txt = _flatten_content(content_val)
+                        if txt:
+                            ids.extend(self.encode_plain(txt))
+                    tcs = am.get("tool_calls")
+                    if isinstance(tcs, list):
+                        for tc in tcs:
+                            if isinstance(tc, dict):
+                                group_calls.append(tc)
+                    prefix_flag = bool(am.get("prefix", False))
+                    idx += 1
+
+                for call in group_calls:
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    fn_name = str(fn.get("name") or "").strip()
+                    fn_args = fn.get("arguments")
+                    if fn_args is None:
+                        args_str = "{}"
+                    elif isinstance(fn_args, str):
+                        args_str = fn_args if fn_args.strip() else "{}"
+                    else:
+                        args_str = json.dumps(fn_args, ensure_ascii=False)
+                    ids.append(ID_TOOL_CALLS)
+                    if fn_name:
+                        ids.extend(self.encode_plain(fn_name))
+                    ids.append(ID_ARGS)
+                    if args_str:
+                        ids.extend(self.encode_plain(args_str))
+                last_calls = group_calls
+                if not prefix_flag:
+                    ids.append(ID_EOS)
+                continue
+
+            if role == "tool":
+                emit_tools_and_settings()
+                tool_results: List[Dict[str, Any]] = []
+                while idx < len(norm_msgs) and norm_msgs[idx]["role"] == "tool":
+                    tool_results.append(norm_msgs[idx]["raw"])
+                    idx += 1
+
+                # Order tool results to match preceding assistant tool_calls ids first (exact Tekken v15 template)
+                ordered_results: List[Dict[str, Any]] = []
+                call_ids = [str(c.get("id")) for c in last_calls if isinstance(c, dict) and c.get("id")]
+                call_id_set = set(call_ids)
+                for cid_match in call_ids:
+                    for res in tool_results:
+                        if str(res.get("tool_call_id") or "") == cid_match:
+                            ordered_results.append(res)
+                for res in tool_results:
+                    tcid = str(res.get("tool_call_id") or "")
+                    if not tcid or tcid not in call_id_set:
+                        ordered_results.append(res)
+
+                for res in ordered_results:
+                    res_text = _flatten_content(res.get("content"))
+                    ids.append(ID_TOOL_RESULTS)
+                    if res_text:
+                        ids.extend(self.encode_plain(res_text))
+                    ids.append(ID_TOOL_RESULTS_END)
+                last_calls = []
+                continue
+
             idx += 1
 
-        # Ensure prompt ends ready for assistant reply
-        if not turns or turns[-1]["role"] == "assistant":
+        # Ensure prompt ends ready for assistant reply (tool results already prime assistant directly)
+        non_sys = [x for x in norm_msgs if x["role"] != "system"]
+        if not non_sys or (non_sys[-1]["role"] == "assistant" and not bool(non_sys[-1]["raw"].get("prefix", False))):
+            emit_tools_and_settings()
             ids.append(ID_INST)
             ids.append(ID_INST_END)
         return ids
@@ -539,7 +723,7 @@ def make_handler(engine: NemoChonkEngine):
                                 "object": "model",
                                 "created": int(time.time()),
                                 "owned_by": "redstrata-nemochonk",
-                                "meta": {"n_ctx_train": engine.max_ctx},
+                                "meta": {"n_ctx": engine.max_ctx, "n_ctx_train": engine.max_ctx},
                             }
                         ],
                     },
@@ -617,6 +801,10 @@ def make_handler(engine: NemoChonkEngine):
             elif isinstance(stops, list):
                 stop_list = [str(s) for s in stops if s]
 
+            tools = req.get("tools")
+            tool_choice = req.get("tool_choice")
+            json_schema = _extract_json_schema(req)
+
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
 
@@ -624,7 +812,13 @@ def make_handler(engine: NemoChonkEngine):
             with engine.lock:
                 try:
                     engine._ensure_alive()
-                    prompt_ids = engine.build_prompt_ids(messages, reasoning_effort)
+                    prompt_ids = engine.build_prompt_ids(
+                        messages,
+                        reasoning_effort,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        json_schema=json_schema,
+                    )
                     avail = engine.max_ctx - len(prompt_ids) - 2
                     if avail < 1:
                         self._send_json(
@@ -665,7 +859,7 @@ def make_handler(engine: NemoChonkEngine):
                             }
                         )
 
-                        in_think = False
+                        mode = "content"  # content | think | tc_name | tc_call_id | tc_args
                         dec = codecs.getincrementaldecoder("utf-8")("replace")
                         comp_tokens = 0
                         finish_reason = "length"
@@ -674,6 +868,13 @@ def make_handler(engine: NemoChonkEngine):
                         holdback = max((len(s) for s in stop_list), default=0) - 1 if stop_list else 0
                         pending_content = ""
                         hit_stop = False
+                        tc_count = 0
+                        tc_active = False
+                        tc_header_sent = False
+                        tc_index = -1
+                        tc_id_buf: List[str] = []
+                        tc_name_buf: List[str] = []
+                        tc_args_has_text = False
 
                         def emit_content_text(chunk_txt: str) -> bool:
                             nonlocal pending_content, finish_reason, hit_stop
@@ -732,6 +933,117 @@ def make_handler(engine: NemoChonkEngine):
                                 )
                             return False
 
+                        def flush_pending_content_before_special() -> None:
+                            nonlocal pending_content
+                            if pending_content and not hit_stop:
+                                send_sse(
+                                    {
+                                        "id": cid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": engine.model_name,
+                                        "choices": [{"index": 0, "delta": {"content": pending_content}, "finish_reason": None}],
+                                    }
+                                )
+                                pending_content = ""
+
+                        def send_tc_header(initial_args: str = "") -> None:
+                            nonlocal tc_header_sent, tc_count
+                            if tc_header_sent:
+                                return
+                            tc_header_sent = True
+                            tc_count += 1
+                            send_sse(
+                                {
+                                    "id": cid,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": engine.model_name,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {
+                                                "tool_calls": [
+                                                    {
+                                                        "index": tc_index,
+                                                        "id": _make_tool_call_id("".join(tc_id_buf)),
+                                                        "type": "function",
+                                                        "function": {
+                                                            "name": "".join(tc_name_buf).strip(),
+                                                            "arguments": initial_args,
+                                                        },
+                                                    }
+                                                ]
+                                            },
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            )
+
+                        def finalize_active_tc() -> None:
+                            nonlocal tc_active, tc_args_has_text
+                            if not tc_active:
+                                return
+                            tail_tc = dec.decode(b"", final=True)
+                            if tail_tc:
+                                if mode == "tc_name":
+                                    tc_name_buf.append(tail_tc)
+                                elif mode == "tc_call_id":
+                                    tc_id_buf.append(tail_tc)
+                                elif mode == "tc_args":
+                                    send_tc_header()
+                                    tc_args_has_text = True
+                                    send_sse(
+                                        {
+                                            "id": cid,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": engine.model_name,
+                                            "choices": [
+                                                {
+                                                    "index": 0,
+                                                    "delta": {
+                                                        "tool_calls": [
+                                                            {
+                                                                "index": tc_index,
+                                                                "function": {"arguments": tail_tc},
+                                                            }
+                                                        ]
+                                                    },
+                                                    "finish_reason": None,
+                                                }
+                                            ],
+                                        }
+                                    )
+                            if not tc_header_sent:
+                                if "".join(tc_name_buf).strip():
+                                    send_tc_header("{}")
+                            elif not tc_args_has_text:
+                                send_sse(
+                                    {
+                                        "id": cid,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": engine.model_name,
+                                        "choices": [
+                                            {
+                                                "index": 0,
+                                                "delta": {
+                                                    "tool_calls": [
+                                                        {
+                                                            "index": tc_index,
+                                                            "function": {"arguments": "{}"},
+                                                        }
+                                                    ]
+                                                },
+                                                "finish_reason": None,
+                                            }
+                                        ],
+                                    }
+                                )
+                            tc_active = False
+
                         with contextlib.closing(
                             engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed)
                         ) as gen:
@@ -745,11 +1057,19 @@ def make_handler(engine: NemoChonkEngine):
                                     continue
                                 comp_tokens += 1
                                 if tid == ID_THINK:
-                                    in_think = True
+                                    if tc_active:
+                                        finalize_active_tc()
+                                    else:
+                                        tail_c = dec.decode(b"", final=True)
+                                        if tail_c and mode == "content":
+                                            emit_content_text(tail_c)
+                                        flush_pending_content_before_special()
+                                    dec = codecs.getincrementaldecoder("utf-8")("replace")
+                                    mode = "think"
                                     continue
                                 if tid == ID_THINK_END:
                                     tail = dec.decode(b"", final=True)
-                                    if tail:
+                                    if tail and mode == "think":
                                         send_sse(
                                             {
                                                 "id": cid,
@@ -760,12 +1080,59 @@ def make_handler(engine: NemoChonkEngine):
                                             }
                                         )
                                     dec = codecs.getincrementaldecoder("utf-8")("replace")
-                                    in_think = False
+                                    mode = "content"
+                                    continue
+                                if tid == ID_TOOL_CALLS:
+                                    if tc_active:
+                                        finalize_active_tc()
+                                    else:
+                                        tail_pre = dec.decode(b"", final=True)
+                                        if tail_pre:
+                                            if mode == "think":
+                                                send_sse(
+                                                    {
+                                                        "id": cid,
+                                                        "object": "chat.completion.chunk",
+                                                        "created": created,
+                                                        "model": engine.model_name,
+                                                        "choices": [{"index": 0, "delta": {"reasoning_content": tail_pre}, "finish_reason": None}],
+                                                    }
+                                                )
+                                            elif mode == "content":
+                                                if emit_content_text(tail_pre):
+                                                    break
+                                        flush_pending_content_before_special()
+                                    dec = codecs.getincrementaldecoder("utf-8")("replace")
+                                    tc_active = True
+                                    tc_header_sent = False
+                                    tc_index += 1
+                                    tc_id_buf = []
+                                    tc_name_buf = []
+                                    tc_args_has_text = False
+                                    mode = "tc_name"
+                                    continue
+                                if tid == ID_CALL_ID and tc_active:
+                                    tail_cid = dec.decode(b"", final=True)
+                                    if tail_cid and mode == "tc_name":
+                                        tc_name_buf.append(tail_cid)
+                                    dec = codecs.getincrementaldecoder("utf-8")("replace")
+                                    mode = "tc_call_id"
+                                    continue
+                                if tid == ID_ARGS and tc_active:
+                                    tail_arg = dec.decode(b"", final=True)
+                                    if tail_arg:
+                                        if mode == "tc_name":
+                                            tc_name_buf.append(tail_arg)
+                                        elif mode == "tc_call_id":
+                                            tc_id_buf.append(tail_arg)
+                                    dec = codecs.getincrementaldecoder("utf-8")("replace")
+                                    mode = "tc_args"
+                                    send_tc_header()
                                     continue
                                 text = dec.decode(piece, final=False)
                                 if not text:
                                     continue
-                                if in_think:
+                                if mode == "think":
                                     send_sse(
                                         {
                                             "id": cid,
@@ -775,40 +1142,75 @@ def make_handler(engine: NemoChonkEngine):
                                             "choices": [{"index": 0, "delta": {"reasoning_content": text}, "finish_reason": None}],
                                         }
                                     )
-                                else:
-                                    if emit_content_text(text):
-                                        break
-
-                        if not hit_stop:
-                            tail = dec.decode(b"", final=True)
-                            if tail:
-                                if in_think:
+                                elif mode == "tc_name":
+                                    tc_name_buf.append(text)
+                                elif mode == "tc_call_id":
+                                    tc_id_buf.append(text)
+                                elif mode == "tc_args":
+                                    send_tc_header()
+                                    tc_args_has_text = True
                                     send_sse(
                                         {
                                             "id": cid,
                                             "object": "chat.completion.chunk",
                                             "created": created,
                                             "model": engine.model_name,
-                                            "choices": [{"index": 0, "delta": {"reasoning_content": tail}, "finish_reason": None}],
+                                            "choices": [
+                                                {
+                                                    "index": 0,
+                                                    "delta": {
+                                                        "tool_calls": [
+                                                            {
+                                                                "index": tc_index,
+                                                                "function": {"arguments": text},
+                                                            }
+                                                        ]
+                                                    },
+                                                    "finish_reason": None,
+                                                }
+                                            ],
                                         }
                                     )
                                 else:
-                                    emit_content_text(tail)
-                            if not hit_stop and pending_content:
-                                send_sse(
-                                    {
-                                        "id": cid,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": engine.model_name,
-                                        "choices": [{"index": 0, "delta": {"content": pending_content}, "finish_reason": None}],
-                                    }
-                                )
-                                pending_content = ""
+                                    if emit_content_text(text):
+                                        break
+
+                        if not hit_stop:
+                            if tc_active:
+                                finalize_active_tc()
+                            else:
+                                tail = dec.decode(b"", final=True)
+                                if tail:
+                                    if mode == "think":
+                                        send_sse(
+                                            {
+                                                "id": cid,
+                                                "object": "chat.completion.chunk",
+                                                "created": created,
+                                                "model": engine.model_name,
+                                                "choices": [{"index": 0, "delta": {"reasoning_content": tail}, "finish_reason": None}],
+                                            }
+                                        )
+                                    else:
+                                        emit_content_text(tail)
+                                if not hit_stop and pending_content:
+                                    send_sse(
+                                        {
+                                            "id": cid,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": engine.model_name,
+                                            "choices": [{"index": 0, "delta": {"content": pending_content}, "finish_reason": None}],
+                                        }
+                                    )
+                                    pending_content = ""
+
+                        if tc_count > 0:
+                            finish_reason = "tool_calls"
 
                         tps = (comp_tokens / (tg_ms / 1000.0)) if tg_ms > 0 else 0.0
                         engine._log(
-                            f"[gen] pt={len(prompt_ids)} ct={comp_tokens} pp={pp_ms:.0f}ms tg={tg_ms:.0f}ms ({tps:.2f} tok/s)"
+                            f"[gen] pt={len(prompt_ids)} ct={comp_tokens} pp={pp_ms:.0f}ms tg={tg_ms:.0f}ms ({tps:.2f} tok/s) tc={tc_count}"
                         )
                         send_sse(
                             {
@@ -836,14 +1238,46 @@ def make_handler(engine: NemoChonkEngine):
                         return
 
                     # Non-streaming response
-                    in_think = False
+                    mode = "content"
                     dec = codecs.getincrementaldecoder("utf-8")("replace")
                     think_buf: List[str] = []
                     content_buf: List[str] = []
+                    tool_calls_out: List[Dict[str, Any]] = []
+                    tc_active = False
+                    tc_id_buf = []
+                    tc_name_buf = []
+                    tc_args_buf: List[str] = []
                     comp_tokens = 0
                     finish_reason = "length"
                     pp_ms = 0.0
                     tg_ms = 0.0
+
+                    def flush_nonstream_tc() -> None:
+                        nonlocal tc_active
+                        if not tc_active:
+                            return
+                        tail_tc = dec.decode(b"", final=True)
+                        if tail_tc:
+                            if mode == "tc_name":
+                                tc_name_buf.append(tail_tc)
+                            elif mode == "tc_call_id":
+                                tc_id_buf.append(tail_tc)
+                            elif mode == "tc_args":
+                                tc_args_buf.append(tail_tc)
+                        fn_name = "".join(tc_name_buf).strip()
+                        if fn_name:
+                            raw_args = "".join(tc_args_buf).strip()
+                            tool_calls_out.append(
+                                {
+                                    "id": _make_tool_call_id("".join(tc_id_buf)),
+                                    "type": "function",
+                                    "function": {
+                                        "name": fn_name,
+                                        "arguments": raw_args if raw_args else "{}",
+                                    },
+                                }
+                            )
+                        tc_active = False
 
                     with contextlib.closing(
                         engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed)
@@ -858,22 +1292,73 @@ def make_handler(engine: NemoChonkEngine):
                                 continue
                             comp_tokens += 1
                             if tid == ID_THINK:
-                                in_think = True
+                                if tc_active:
+                                    flush_nonstream_tc()
+                                else:
+                                    tail_p = dec.decode(b"", final=True)
+                                    if tail_p and mode == "content":
+                                        content_buf.append(tail_p)
+                                dec = codecs.getincrementaldecoder("utf-8")("replace")
+                                mode = "think"
                                 continue
                             if tid == ID_THINK_END:
                                 tail = dec.decode(b"", final=True)
-                                if tail:
+                                if tail and mode == "think":
                                     think_buf.append(tail)
                                 dec = codecs.getincrementaldecoder("utf-8")("replace")
-                                in_think = False
+                                mode = "content"
+                                continue
+                            if tid == ID_TOOL_CALLS:
+                                if tc_active:
+                                    flush_nonstream_tc()
+                                else:
+                                    tail_p = dec.decode(b"", final=True)
+                                    if tail_p:
+                                        (think_buf if mode == "think" else content_buf).append(tail_p)
+                                dec = codecs.getincrementaldecoder("utf-8")("replace")
+                                tc_active = True
+                                tc_id_buf = []
+                                tc_name_buf = []
+                                tc_args_buf = []
+                                mode = "tc_name"
+                                continue
+                            if tid == ID_CALL_ID and tc_active:
+                                tail_cid = dec.decode(b"", final=True)
+                                if tail_cid and mode == "tc_name":
+                                    tc_name_buf.append(tail_cid)
+                                dec = codecs.getincrementaldecoder("utf-8")("replace")
+                                mode = "tc_call_id"
+                                continue
+                            if tid == ID_ARGS and tc_active:
+                                tail_arg = dec.decode(b"", final=True)
+                                if tail_arg:
+                                    if mode == "tc_name":
+                                        tc_name_buf.append(tail_arg)
+                                    elif mode == "tc_call_id":
+                                        tc_id_buf.append(tail_arg)
+                                dec = codecs.getincrementaldecoder("utf-8")("replace")
+                                mode = "tc_args"
                                 continue
                             text = dec.decode(piece, final=False)
-                            if text:
-                                (think_buf if in_think else content_buf).append(text)
+                            if not text:
+                                continue
+                            if mode == "think":
+                                think_buf.append(text)
+                            elif mode == "tc_name":
+                                tc_name_buf.append(text)
+                            elif mode == "tc_call_id":
+                                tc_id_buf.append(text)
+                            elif mode == "tc_args":
+                                tc_args_buf.append(text)
+                            else:
+                                content_buf.append(text)
 
-                    tail = dec.decode(b"", final=True)
-                    if tail:
-                        (think_buf if in_think else content_buf).append(tail)
+                    if tc_active:
+                        flush_nonstream_tc()
+                    else:
+                        tail = dec.decode(b"", final=True)
+                        if tail:
+                            (think_buf if mode == "think" else content_buf).append(tail)
 
                     content_str = "".join(content_buf)
                     for s in stop_list:
@@ -882,14 +1367,22 @@ def make_handler(engine: NemoChonkEngine):
                             content_str = content_str[:pos]
                             finish_reason = "stop"
                     think_str = "".join(think_buf)
+                    if tool_calls_out:
+                        finish_reason = "tool_calls"
+
                     tps = (comp_tokens / (tg_ms / 1000.0)) if tg_ms > 0 else 0.0
                     engine._log(
-                        f"[gen] pt={len(prompt_ids)} ct={comp_tokens} pp={pp_ms:.0f}ms tg={tg_ms:.0f}ms ({tps:.2f} tok/s)"
+                        f"[gen] pt={len(prompt_ids)} ct={comp_tokens} pp={pp_ms:.0f}ms tg={tg_ms:.0f}ms ({tps:.2f} tok/s) tc={len(tool_calls_out)}"
                     )
 
-                    msg_obj: Dict[str, Any] = {"role": "assistant", "content": content_str}
+                    msg_obj: Dict[str, Any] = {
+                        "role": "assistant",
+                        "content": None if (tool_calls_out and not content_str) else content_str,
+                    }
                     if think_str:
                         msg_obj["reasoning_content"] = think_str
+                    if tool_calls_out:
+                        msg_obj["tool_calls"] = tool_calls_out
 
                     self._send_json(
                         200,

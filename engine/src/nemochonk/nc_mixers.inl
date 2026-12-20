@@ -185,11 +185,23 @@
             std::stable_sort(cold.begin(),cold.end(),[&](int a,int b){return counts[a]>counts[b];});
             std::stable_sort(victims.begin(),victims.end(),[&](int a,int b){return counts[a]<counts[b];});
         }
+        const size_t ebytes = m.vram_expert_bytes(eb);
         Pool pool{m.d_expert_pool,eb.total(),eb.w1_packed,
                   eb.w1_packed+eb.w1_scale,eb.w1_packed+eb.w1_scale+eb.w2_packed};
+        sm86::qtip::QtipPool qpool{
+            m.d_expert_pool, m.qtip_lay.total(),
+            m.qtip_lay.off_w1_sv(), m.qtip_lay.off_w2_trellis(), m.qtip_lay.off_w2_sv(),
+            nullptr, m.d_qtip_su_w1, m.d_qtip_su_w2, m.d_qtip_lut_bf16,
+            m.qtip_L_bits, m.qtip_codebook_id
+        };
         auto launch=[&](const SlabMap& map){
-            slab(g.d_latent_in,pool,g.d_topk_ids,g.d_topk_wts,g.mx_work,T,
-                 cfg.expert_hidden_dim,g.stream,map,cfg.clamp_scale);
+            if (m.use_qtip_vram) {
+                sm86::qtip::slab_qtip(g.d_latent_in, qpool, g.d_topk_ids, g.d_topk_wts, g.qtip_work, T,
+                                      cfg.expert_hidden_dim, g.stream, map, cfg.clamp_scale);
+            } else {
+                slab(g.d_latent_in,pool,g.d_topk_ids,g.d_topk_wts,g.mx_work,T,
+                     cfg.expert_hidden_dim,g.stream,map,cfg.clamp_scale);
+            }
         };
         SlabMap resident;
         std::copy_n(m.expert_to_slot.data(),512,resident.slot);
@@ -203,19 +215,20 @@
             for(int j=0;j<n;j++){
                 int e=cold[i+j];
                 map.slot[e]=j;
-                cudaMemcpyAsync(g.slab[b]+j*eb.total(),m.host_w1_p(e),eb.total(),
+                cudaMemcpyAsync(g.slab[b]+j*ebytes,m.vram_promo_src(e),ebytes,
                                 cudaMemcpyHostToDevice,g.copy_stream);
             }
             cudaEventRecord(g.ready[b],g.copy_stream);
             cudaStreamWaitEvent(g.stream,g.ready[b],0);
             pool.data=g.slab[b];
+            qpool.data=g.slab[b];
             launch(map);
             for(int j=0;j<n && i+j<(cache_warm?cache_warm:stage_warm) && i+j<int(victims.size());j++){
                 int old=victims[i+j], e=cold[i+j];
                 if(cache_warm ? m.adaptive->warm_score(e)<=m.adaptive->warm_score(old)+1
                               : counts[e]<=counts[old]) break;
                 int slot=m.expert_to_slot[old];
-                live::warm(m.gpu_slot_base(slot,eb),g.slab[b]+j*eb.total(),eb.total(),g.stream,
+                live::warm(m.gpu_slot_ptr(slot,eb),g.slab[b]+j*ebytes,ebytes,g.stream,
                            old,e,m.expert_to_slot,m.slot_to_expert);
                 changed=true;
                 stats.lru_promotions++;

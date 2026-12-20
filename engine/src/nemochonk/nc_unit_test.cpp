@@ -9,6 +9,7 @@
 #include "nc_kernels.cuh"
 #include <cuda_fp8.h>
 #include "nc_frspec.hpp"
+#include "nc_qtip_loader.hpp"
 #include "nc_specter.hpp"
 #include "nc_speculative.hpp"
 #include "nc_tekken.hpp"
@@ -1351,6 +1352,72 @@ static bool test_frspec_ja_protected_vocab() {
     return ok;
 }
 
+static bool test_qtip3_cpu_avx2_and_sidecar() {
+    constexpr int R = 64, K = 768, L = 14;
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    std::vector<float> lut(256), su(K), x(K), x_rot(K);
+    for (int i = 0; i < 256; ++i) lut[i] = -2.5f + 5.0f * (i + 0.5f) / 256.0f;
+    for (int i = 0; i < K; ++i) { su[i] = (rng() & 1) ? 1.0f : -1.0f; x[i] = u(rng); }
+    nc_qtip_had128_su_cpu(x.data(), su.data(), x_rot.data(), K);
+    // Hadamard orthogonality: ||x_rot|| == ||x||
+    double n0 = 0, n1 = 0;
+    for (int i = 0; i < K; ++i) { n0 += (double)x[i]*x[i]; n1 += (double)x_rot[i]*x_rot[i]; }
+    bool ok_had = std::fabs(n0 - n1) / (n0 + 1e-12) < 1e-5;
+
+    std::vector<uint32_t> W((size_t)R * (K / 256 * 24));
+    std::vector<uint16_t> sv(R, 0x3C00u); // fp16 1.0
+    for (auto& w : W) w = rng();
+    std::vector<float> y_ref(R), y_avx(R);
+    nc_qtip_gemv_scalar_ref(W.data(), sv.data(), x_rot.data(), y_ref.data(), R, K, L, 3, lut.data());
+    nc_qtip_gemv_avx2_4r(W.data(), sv.data(), x_rot.data(), y_avx.data(), R, K, L, lut.data());
+    double num = 0, dr = 0, da = 0;
+    for (int i = 0; i < R; ++i) { num += (double)y_ref[i]*y_avx[i]; dr += (double)y_ref[i]*y_ref[i]; da += (double)y_avx[i]*y_avx[i]; }
+    double cos_v = num / (std::sqrt(dr * da) + 1e-30);
+    bool ok_avx = (cos_v >= 0.999999);
+
+    // Sidecar NCQTIP01 header + LUT + index roundtrip test
+    std::string tmp_path = "nc_unit_test_tmp.ncqtip";
+    NcQtipHeader hdr{};
+    std::memcpy(hdr.magic, "NCQTIP01", 8);
+    hdr.version = 1; hdr.codebook_id = 3; hdr.trellis_L = 14; hdr.trellis_K_x2 = 6;
+    hdr.seq_len = 256; hdr.had_block_size = 128; hdr.rht_flags = 0x15;
+    hdr.num_moe_layers = 29; hdr.num_experts = 2; hdr.latent_dim = 256; hdr.inter_dim = 256;
+    hdr.layer_mask = (1u << 9); hdr.lut_offset = 1024; hdr.index_offset = 2048;
+    const auto lay = QtipExpertLayout::make(256, 256);
+    std::vector<uint8_t> page(4096, 0);
+    std::memcpy(page.data(), &hdr, sizeof(hdr));
+    std::memcpy(page.data() + 1024, lut.data(), 1024);
+    uint64_t offs[29] = {}; offs[9] = 4096;
+    std::memcpy(page.data() + 2048, offs, sizeof(offs));
+    std::vector<uint8_t> su_buf(QTIP_SU_PADDED_BYTES, 0);
+    std::vector<float> su1(256, 1.0f), su2(256, -1.0f);
+    std::memcpy(su_buf.data(), su1.data(), 256 * 4);
+    std::memcpy(su_buf.data() + 256 * 4, su2.data(), 256 * 4);
+    std::vector<uint8_t> payload(2 * lay.total(), 0x5Au);
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(page.data()), (std::streamsize)page.size());
+        ofs.write(reinterpret_cast<const char*>(su_buf.data()), (std::streamsize)su_buf.size());
+        ofs.write(reinterpret_cast<const char*>(payload.data()), (std::streamsize)payload.size());
+    }
+    NcQtipSidecar sc;
+    std::string err;
+    bool ok_sc = sc.open(tmp_path, err) && sc.has_layer(9) && !sc.has_layer(0);
+    if (ok_sc) {
+        std::vector<float> r_su1, r_su2;
+        std::vector<uint8_t> r_pay(2 * lay.total(), 0);
+        ok_sc &= sc.read_layer(9, r_su1, r_su2, r_pay.data(), r_pay.size(), err);
+        ok_sc &= (r_su1.size() == 256 && r_su1[0] == 1.0f && r_su2[0] == -1.0f && r_pay[0] == 0x5Au && r_pay.back() == 0x5Au);
+    }
+    std::remove(tmp_path.c_str());
+
+    bool ok = ok_had && ok_avx && ok_sc;
+    std::printf("[PASS/CHECK] QTIP 3.0bit had128=%d AVX2_cos=%.7f sidecar_roundtrip=%d exact=%d\n",
+                int(ok_had), cos_v, int(ok_sc), int(ok));
+    return ok;
+}
+
 int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if(argc==4 && !std::strcmp(argv[1],"--split-live"))
@@ -1364,6 +1431,7 @@ int main(int argc,char** argv) {
     ok &= test_sample_speculative_row_min_p_zero();
     ok &= test_specter_cost_model();
     ok &= test_frspec_ja_protected_vocab();
+    ok &= test_qtip3_cpu_avx2_and_sidecar();
     ok &= test_cvec_project();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();

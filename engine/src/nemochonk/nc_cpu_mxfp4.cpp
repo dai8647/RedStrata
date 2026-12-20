@@ -352,6 +352,23 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                 continue;
             }
 #endif
+            if (grp.fmt == ExpertFmt::QTIP3) {
+                const uint32_t* w1_row = reinterpret_cast<const uint32_t*>(grp.w1_packed) + (size_t)r0 * (size_t)(H / 256 * 24);
+                const uint16_t* sv1_row = reinterpret_cast<const uint16_t*>(grp.w1_scale) + r0;
+                const int nrows = r1 - r0;
+                std::vector<float> tmp_out((size_t)nrows);
+                for (int m = 0; m < cnt; ++m) {
+                    const float* xr = qtip_x_rot_.data() + static_cast<size_t>(grp.token_idx[m]) * H;
+                    if (use_avx2_ && grp.qtip_cb == 3) {
+                        nc_qtip_gemv_avx2_4r(w1_row, sv1_row, xr, tmp_out.data(), nrows, H, grp.qtip_L_bits, grp.qtip_lut);
+                    } else {
+                        nc_qtip_gemv_scalar_ref(w1_row, sv1_row, xr, tmp_out.data(), nrows, H, grp.qtip_L_bits, grp.qtip_cb, grp.qtip_lut);
+                    }
+                    float* dst = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
+                    for (int j = 0; j < nrows; ++j) dst[j] = clamped_relu2_scalar(tmp_out[(size_t)j], cur_clamp_);
+                }
+                continue;
+            }
             if (grp.fmt == ExpertFmt::MXFP4) {
                 if (cnt == 1) {
                     const float* x = cur_latent_all_ + static_cast<size_t>(grp.token_idx[0]) * H;
@@ -469,6 +486,35 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                 continue;
             }
 #endif
+            if (grp.fmt == ExpertFmt::QTIP3) {
+                const uint32_t* w2_row = reinterpret_cast<const uint32_t*>(grp.w2_packed) + (size_t)r0 * (size_t)(I / 256 * 24);
+                const uint16_t* sv2_row = reinterpret_cast<const uint16_t*>(grp.w2_scale) + r0;
+                const int nrows = r1 - r0;
+                if (rot_tmp.size() < static_cast<size_t>(cnt) * static_cast<size_t>(I)) {
+                    rot_tmp.resize(static_cast<size_t>(cnt) * static_cast<size_t>(I));
+                }
+                if (cached_sk_grp != g_i) {
+                    for (int m = 0; m < cnt; ++m) {
+                        nc_qtip_had128_su_cpu(inter_buf_.data() + static_cast<size_t>(ioff + m) * I,
+                                              grp.qtip_su_w2, rot_tmp.data() + static_cast<size_t>(m) * I, I);
+                    }
+                    cached_sk_grp = g_i;
+                }
+                std::vector<float> tmp_out((size_t)nrows);
+                for (int m = 0; m < cnt; ++m) {
+                    const float* ar = rot_tmp.data() + static_cast<size_t>(m) * I;
+                    if (use_avx2_ && grp.qtip_cb == 3) {
+                        nc_qtip_gemv_avx2_4r(w2_row, sv2_row, ar, tmp_out.data(), nrows, I, grp.qtip_L_bits, grp.qtip_lut);
+                    } else {
+                        nc_qtip_gemv_scalar_ref(w2_row, sv2_row, ar, tmp_out.data(), nrows, I, grp.qtip_L_bits, grp.qtip_cb, grp.qtip_lut);
+                    }
+                    float* dst = stable_ ? (partial_.data() + static_cast<size_t>(ioff + m) * H)
+                                         : (my_out + static_cast<size_t>(grp.token_idx[m]) * H);
+                    const float wt = grp.weight[m];
+                    for (int j = 0; j < nrows; ++j) dst[r0 + j] += tmp_out[(size_t)j] * wt;
+                }
+                continue;
+            }
             if (grp.fmt == ExpertFmt::MXFP4) {
                 if (cnt == 1) {
                     const float* x = inter_buf_.data() + static_cast<size_t>(ioff) * I;
@@ -563,10 +609,27 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     grp_inter_off_.resize(static_cast<size_t>(n_groups));
     int total_toks = 0;
     has_sk_groups_ = false;
+    has_qtip_groups_ = false;
+    const float* qtip_su1 = nullptr;
     for (int g = 0; g < n_groups; ++g) {
         grp_inter_off_[static_cast<size_t>(g)] = total_toks;
         total_toks += groups[g].count;
-        if (groups[g].fmt != ExpertFmt::MXFP4) has_sk_groups_ = true;
+        if (groups[g].fmt == ExpertFmt::QTIP3) {
+            has_qtip_groups_ = true;
+            qtip_su1 = groups[g].qtip_su_w1;
+        } else if (groups[g].fmt != ExpertFmt::MXFP4) {
+            has_sk_groups_ = true;
+        }
+    }
+
+    if (has_qtip_groups_ && qtip_su1 != nullptr) {
+        qtip_x_rot_.resize(static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim));
+        for (int t = 0; t < n_tokens; ++t) {
+            nc_qtip_had128_su_cpu(latent_in_all + static_cast<size_t>(t) * latent_dim,
+                                  qtip_su1,
+                                  qtip_x_rot_.data() + static_cast<size_t>(t) * latent_dim,
+                                  latent_dim);
+        }
     }
 
     if (has_sk_groups_) {
@@ -585,7 +648,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     if (!stable_ && tls_out_.size() < need_tls) tls_out_.resize(need_tls);
 
 #if defined(NC_HAVE_AVX2_TU)
-    use_q8_ = stable_ && q8_ && use_avx2_ && !has_sk_groups_ && !(latent_dim%32) && !(inter_dim%32);
+    use_q8_ = stable_ && q8_ && use_avx2_ && !has_sk_groups_ && !has_qtip_groups_ && !(latent_dim%32) && !(inter_dim%32);
     if(use_q8_){
         q8_input_.resize(size_t(n_tokens)*latent_dim/32);
         if(q8_inter_.size()<need_inter/32)q8_inter_.resize(need_inter/32);

@@ -19,6 +19,7 @@
 #include "nc_mqa_fast_sm86.cuh"
 #include "nc_turboquant_sm86.cuh"
 #include "nc_mxfp4_decode_sm86.cuh"
+#include "nc_qtip_sm86.cuh"
 #include "nc_gdp_wy_sm86.cuh"
 #include <cuda_fp8.h>
 #include "nc_gguf.hpp"
@@ -154,6 +155,9 @@ namespace strata::nemochonk {
 struct NcEngine::Impl {
     SafetensorsDir st;
     GgufDir gguf;
+    NcQtipSidecar qtip_sidecar;
+    bool qtip_vram_en = false;
+    bool qtip_cpu_en = false;
     bool is_gguf = false;
     ExpertBytes eb;
     std::vector<GpuCtx> gpus;
@@ -901,8 +905,47 @@ struct NcEngine::Impl {
         // Allocate VRAM expert pool on Primary GPU
         if (m.vram_slots > 0) {
             cudaSetDevice(g.dev_id);
-            m.d_expert_pool = g.dev_alloc<uint8_t>(m.slot_to_expert.size() * eb.total(), err);
+            m.d_expert_pool = g.dev_alloc<uint8_t>(m.slot_to_expert.size() * m.vram_expert_bytes(eb), err);
             if (!m.d_expert_pool) return false;
+        }
+        // Phase 4 QTIP 3.0bit: load sidecar layer into host shadow, upload su_w1/su_w2 and resident VRAM slots
+        if (m.use_qtip_vram) {
+            const size_t q_layer_bytes = (size_t)E * m.qtip_lay.total();
+            m.qtip_host_shadow.reset(new uint8_t[q_layer_bytes]);
+            m.qtip_host_shadow_bytes = q_layer_bytes;
+            if (!qtip_sidecar.read_layer(m.moe_ordinal, m.h_qtip_su_w1, m.h_qtip_su_w2,
+                                         m.qtip_host_shadow.get(), q_layer_bytes, err)) {
+                return false;
+            }
+            cudaSetDevice(g.dev_id);
+            m.d_qtip_su_w1 = g.dev_alloc<float>((size_t)L, err);
+            m.d_qtip_su_w2 = g.dev_alloc<float>((size_t)I, err);
+            if (!m.d_qtip_su_w1 || !m.d_qtip_su_w2) return false;
+            NC_CUDA_CHECK(cudaMemcpy(m.d_qtip_su_w1, m.h_qtip_su_w1.data(), (size_t)L * sizeof(float), cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(m.d_qtip_su_w2, m.h_qtip_su_w2.data(), (size_t)I * sizeof(float), cudaMemcpyHostToDevice));
+            for (int s = 0; s < m.vram_slots; ++s) {
+                int e = mxfp4_ids[(size_t)s];
+                NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_ptr(s, eb),
+                                         m.qtip_host_shadow.get() + (size_t)e * m.qtip_lay.total(),
+                                         m.qtip_lay.total(), cudaMemcpyHostToDevice));
+            }
+            if (m.use_qtip_cpu) {
+                // Pure QTIP3 on this layer: CPU reads directly from qtip_host_shadow, skip MXFP4 host_arena!
+                if ((stage_min || (cache_budget && m.adaptive)) && q_layer_bytes) {
+                    NC_CUDA_CHECK(cudaHostRegister(m.qtip_host_shadow.get(), q_layer_bytes, cudaHostRegisterPortable));
+                    m.qtip_registered = true;
+                }
+                m.host_arena_bytes = 0;
+                return true;
+            }
+            if (skip_host_for_vram && !stage_min) {
+                // Static Hybrid VRAM=QTIP3 / RAM=MXFP4 without staging: no dynamic QTIP DMA needed -> free shadow RAM!
+                m.qtip_host_shadow.reset();
+                m.qtip_host_shadow_bytes = 0;
+            } else if ((stage_min || (cache_budget && m.adaptive)) && q_layer_bytes) {
+                NC_CUDA_CHECK(cudaHostRegister(m.qtip_host_shadow.get(), q_layer_bytes, cudaHostRegisterPortable));
+                m.qtip_registered = true;
+            }
         }
         // Allocate VRAM expert pool on Peer GPU (always pinned on peer, never needs host duplicate!)
         if (m.peer_vram_slots > 0 && peer && peer->active()) {
@@ -977,12 +1020,14 @@ struct NcEngine::Impl {
         for (auto& th : threads) th.join();
         for (const auto& te : terrs) if (!te.empty()) { err = te; return false; }
 
-        if((stage_min || (cache_budget && m.adaptive)) && cur_off){
+        // In Hybrid mode (use_qtip_vram && !use_qtip_cpu), host_arena (MXFP4) is CPU-only and never DMA'd to GPU;
+        // only qtip_host_shadow is pinned (32.8 GiB vs 46.2 GiB MXFP4!), avoiding unnecessary WDDM page locking!
+        if((stage_min || (cache_budget && m.adaptive)) && cur_off && !m.use_qtip_vram){
             NC_CUDA_CHECK(cudaHostRegister(m.host_arena.get(),cur_off,cudaHostRegisterPortable));
             m.registered=true;
         }
         // Upload VRAM-resident MXFP4 experts (either from host_arena or directly via tiny staging buffer!)
-        if (m.vram_slots > 0) {
+        if (m.vram_slots > 0 && !m.use_qtip_vram) {
             cudaSetDevice(g.dev_id);
             if (!skip_host_for_vram) {
                 for (int s = 0; s < m.vram_slots; ++s) {
@@ -1240,8 +1285,12 @@ void NcEngine::unload() {
     }
     impl_->peer.free_all();
     for (auto& g : impl_->gpus) g.free_all();
-    for(auto& b:impl_->blocks)if(b.moe.registered)cudaHostUnregister(b.moe.host_arena.get());
+    for(auto& b:impl_->blocks){
+        if(b.moe.registered)cudaHostUnregister(b.moe.host_arena.get());
+        if(b.moe.qtip_registered && b.moe.qtip_host_shadow)cudaHostUnregister(b.moe.qtip_host_shadow.get());
+    }
     if(impl_->mtp.moe.registered)cudaHostUnregister(impl_->mtp.moe.host_arena.get());
+    if(impl_->mtp.moe.qtip_registered && impl_->mtp.moe.qtip_host_shadow)cudaHostUnregister(impl_->mtp.moe.qtip_host_shadow.get());
     impl_->gpus.clear();
     impl_->blocks.clear();
     impl_->gdp_states.clear();
@@ -1422,6 +1471,27 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     impl_->taps_dumped = false;
     impl_->fp8_linear_count = 0;
     impl_->sk_expert_count = 0;
+    impl_->qtip_vram_en = false;
+    impl_->qtip_cpu_en = false;
+    if (opts.expert_quant != "mxfp4") {
+        if (opts.expert_quant != "qtip3" && opts.expert_quant != "qtip3_vram_mxfp4_ram" && opts.expert_quant != "qtip3_hybrid") {
+            err = "Unknown --expert-quant mode: " + opts.expert_quant + " (expected mxfp4, qtip3_vram_mxfp4_ram, or qtip3)";
+            return false;
+        }
+        if (opts.qtip_sidecar.empty()) {
+            err = "--expert-quant " + opts.expert_quant + " requires --qtip-sidecar FILE";
+            return false;
+        }
+        if (!impl_->qtip_sidecar.open(opts.qtip_sidecar, err)) return false;
+        impl_->qtip_vram_en = true;
+        impl_->qtip_cpu_en = (opts.expert_quant == "qtip3");
+        if (!opts.quiet) {
+            std::fprintf(stderr, "[nc] Phase 4 QTIP 3.0bit: mode=%s sidecar=%s L=%u cb=%u layer_mask=0x%08x\n",
+                         opts.expert_quant.c_str(), opts.qtip_sidecar.c_str(),
+                         impl_->qtip_sidecar.hdr.trellis_L, impl_->qtip_sidecar.hdr.codebook_id,
+                         impl_->qtip_sidecar.hdr.layer_mask);
+        }
+    }
 
     int dev_cnt = 0;
     NC_CUDA_CHECK(cudaGetDeviceCount(&dev_cnt));
@@ -1643,6 +1713,18 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
             mx.tiles=g.dev_alloc<sm86::mx::Tile>((Tmax*K+15)/16+511,err);
             mx.inter=g.d_moe_inter; mx.partial=g.d_partial;
             if(!mx.tiles)return false;
+            if (impl_->qtip_vram_en) {
+                g.qtip_work.tiles   = mx.tiles;
+                g.qtip_work.inter   = g.d_moe_inter;
+                g.qtip_work.partial = g.d_partial;
+                if (!(g.qtip_work.lat_rot = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
+                if (!(g.d_qtip_lut_bf16   = g.dev_alloc<uint16_t>(256, err))) return false;
+                uint16_t h_lut_bf16[256];
+                for (int li = 0; li < 256; ++li) {
+                    h_lut_bf16[li] = GgufDir::f32_to_bf16(impl_->qtip_sidecar.lut[li]);
+                }
+                NC_CUDA_CHECK(cudaMemcpy(g.d_qtip_lut_bf16, h_lut_bf16, 256 * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            }
             if(impl_->mx_q8){
                 int blocks=6*(L+K*I)/32;
                 mx.q=g.dev_alloc<sm86::mx::Q8>(blocks,err);
@@ -2208,11 +2290,29 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
 
         std::vector<MoeLayerWeights*> gpu_moes;
         for (int b = placement_.block_start[(size_t)gi]; b < placement_.block_end[(size_t)gi]; ++b) {
-            if (impl_->blocks[(size_t)b].spec.ffn == FfnKind::MOE) gpu_moes.push_back(&impl_->blocks[(size_t)b].moe);
+            if (impl_->blocks[(size_t)b].spec.ffn == FfnKind::MOE) {
+                auto* mp = &impl_->blocks[(size_t)b].moe;
+                mp->moe_ordinal = impl_->blocks[(size_t)b].spec.moe_idx;
+                gpu_moes.push_back(mp);
+            }
         }
         int trunk=int(gpu_moes.size());
         bool has_draft=impl_->mtp.loaded && impl_->mtp.gpu_slot==gi;
-        if(has_draft)gpu_moes.push_back(&impl_->mtp.moe);
+        if(has_draft) {
+            impl_->mtp.moe.moe_ordinal = cfg_.num_moe_layers; // 28
+            gpu_moes.push_back(&impl_->mtp.moe);
+        }
+        for (auto* mp : gpu_moes) {
+            if (impl_->qtip_vram_en && impl_->qtip_sidecar.has_layer(mp->moe_ordinal)) {
+                mp->use_qtip_vram   = true;
+                mp->use_qtip_cpu    = impl_->qtip_cpu_en;
+                mp->qtip_lay        = QtipExpertLayout::make(I, L);
+                mp->qtip_L_bits     = (int)impl_->qtip_sidecar.hdr.trellis_L;
+                mp->qtip_codebook_id= (int)impl_->qtip_sidecar.hdr.codebook_id;
+                mp->d_qtip_lut_bf16 = g.d_qtip_lut_bf16;
+                mp->h_qtip_lut_f32  = impl_->qtip_sidecar.lut;
+            }
+        }
 
         size_t reserve_b = (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
         size_t avail_b = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
@@ -2224,14 +2324,16 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
         bool separate=has_draft && opts.draft_slots>=0;
         if(separate){
             bool draft_spare=impl_->cache_budget && opts.draft_slots>0 && opts.draft_slots<cfg_.num_experts;
-            size_t bytes=size_t(opts.draft_slots+int(draft_spare))*impl_->eb.total();
+            size_t bytes=size_t(opts.draft_slots+int(draft_spare))*impl_->mtp.moe.vram_expert_bytes(impl_->eb);
             if(bytes>avail_b){err="not enough memory for draft slots";return false;}
             avail_b-=bytes;
         }
         int requested=gi==n_gpus-1 && opts.last_slots>=0 ? opts.last_slots : opts.fixed_slots;
         int uniform=int(gpu_moes.size())-int(separate);
         if (uniform) {
-            slots_per_layer = (int)(avail_b / ((size_t)uniform * impl_->eb.total()));
+            size_t sum_slot_bytes = 0;
+            for (int ui = 0; ui < uniform; ++ui) sum_slot_bytes += gpu_moes[(size_t)ui]->vram_expert_bytes(impl_->eb);
+            slots_per_layer = (int)(avail_b / std::max<size_t>(sum_slot_bytes, 1));
             // Charge a spare to partial layers only. Do not round away
             // the spare before handling a fixed 511-slot request.
             if(impl_->cache_budget && slots_per_layer>0 &&
@@ -2288,7 +2390,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
             total_vram_exp += mp->vram_slots;
             total_peer_exp += mp->peer_vram_slots;
             total_ram_bytes += mp->host_arena_bytes;
-            placement_.expert_vram_gib[(size_t)gi] += (double)(mp->slot_to_expert.size() * impl_->eb.total()) / (1024.0 * 1024.0 * 1024.0);
+            placement_.expert_vram_gib[(size_t)gi] += (double)(mp->slot_to_expert.size() * mp->vram_expert_bytes(impl_->eb)) / (1024.0 * 1024.0 * 1024.0);
             placement_.peer_expert_vram_gib += (double)((size_t)mp->peer_vram_slots * impl_->eb.total()) / (1024.0 * 1024.0 * 1024.0);
         }
         if(opts.split_profile){

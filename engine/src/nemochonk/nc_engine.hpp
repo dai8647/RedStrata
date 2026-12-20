@@ -91,6 +91,8 @@ struct NcEngineOpts {
     int apto_min_cold = 12;             // Minimum cold experts per layer to trigger GPU slab work-stealing
     std::string kv_quant = "bf16";      // Phase 3 DSA KV cache format: bf16 (default) or tq4 (TurboQuant 4-bit FWHT+Lloyd-Max)
     bool quest_pages = false;           // Phase 3 Quest non-eviction page-pruned DSA indexer (64-tok pages, active >8K ctx)
+    std::string expert_quant = "mxfp4"; // Phase 4 MoE expert format: mxfp4 (default), qtip3_vram_mxfp4_ram (Hybrid), qtip3
+    std::string qtip_sidecar;           // Path to .ncqtip ("NCQTIP01") sidecar file
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string cvec_file;              // NCV1 projection after each wide residual write
     float cvec_scale = 1.0f;
