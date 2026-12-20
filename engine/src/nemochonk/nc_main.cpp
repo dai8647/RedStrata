@@ -2,6 +2,7 @@
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
 #include "nc_gguf.hpp"
+#include "nc_prefix_cache.hpp"
 #include "nc_tekken.hpp"
 
 #include <algorithm>
@@ -187,6 +188,8 @@ void print_usage() {
         "  --quest-pages 0|1      Phase 3 Quest 64-tok page-pruned DSA indexer for >8K long context (default: 0)\n"
         "  --expert-quant MODE    Phase 4 MoE expert format: mxfp4 (default), qtip3_vram_mxfp4_ram (Hybrid), qtip3\n"
         "  --qtip-sidecar FILE    Path to .ncqtip (NCQTIP01) sidecar file for --expert-quant\n"
+        "  --prefix-cache-slots N Host-RAM hybrid prefix cache slots in --serve (default: 4, 0=off)\n"
+        "  --prefix-cache-max-mb M Host-RAM hybrid prefix cache budget in MiB (default: 2048)\n"
         "  --eval-ppl FILE        Compute teacher-forced NLL/PPL on raw text file\n"
         "  --eval-logits-out FILE Dump per-token top-512 (id, logprob) binary for exact KL divergence\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
@@ -286,6 +289,14 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
     std::printf("READY %d 2\n", opts.max_ctx);
     std::fflush(stdout);
 
+    NcPrefixCache pcache(opts.prefix_cache_slots,
+                         size_t(std::max(0, opts.prefix_cache_max_mb)) << 20,
+                         256);
+    if (pcache.enabled() && !opts.quiet) {
+        std::fprintf(stderr, "[nc] Hybrid prefix cache enabled: slots=%d max_mb=%d (min_tokens=%d)\n",
+                     opts.prefix_cache_slots, opts.prefix_cache_max_mb, pcache.min_tokens());
+    }
+
     std::string line;
     while (std::getline(std::cin, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -347,23 +358,81 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
             auto ids = parse_csv_ints(tok_csv);
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
 
-            eng.reset_state();
             std::mt19937_64 rng(seed);
             NcSampleOpts samp{temp, top_p, min_p, top_k, seed ^ 0xA5A5A5A5A5A5A5A5ULL};
             std::vector<float> logits;
             int next_id = 0;
             std::string err;
             auto t0 = std::chrono::steady_clock::now();
-            if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
+
+            int prefix_hit = 0;
+            bool vram_kv_reused = false;
+            double restore_ms = 0.0;
+            std::vector<int> committed_ids;
+            if (const NcStateCheckpoint* best = pcache.find_best(ids)) {
+                auto r0 = std::chrono::steady_clock::now();
+                if (eng.restore_checkpoint(*best, vram_kv_reused, err)) {
+                    auto r1 = std::chrono::steady_clock::now();
+                    restore_ms = std::chrono::duration<double, std::milli>(r1 - r0).count();
+                    prefix_hit = best->pos;
+                    committed_ids = best->tokens;
+                } else {
+                    err.clear();
+                    eng.reset_state();
+                }
+            } else {
+                eng.reset_state();
+            }
+
+            // If this prompt has a Tekken v15 static header ([BOS]..before first [INST]) that is not yet cached,
+            // prefill up to that boundary first and pin it so every new conversation reuses system+tools.
+            int cur_start = prefix_hit;
+            const int sys_end = pcache.enabled() ? NcPrefixCache::find_system_header_end(ids, pcache.min_tokens()) : 0;
+            if (sys_end > cur_start && sys_end < (int)ids.size() && !pcache.has_exact(ids, sys_end)) {
+                if (!eng.forward_tokens(ids.data() + cur_start, sys_end - cur_start,
+                                        false, nullptr, nullptr, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                committed_ids.insert(committed_ids.end(), ids.begin() + cur_start, ids.begin() + sys_end);
+                NcStateCheckpoint sys_cp;
+                std::string cp_err;
+                if (eng.save_checkpoint(committed_ids, sys_cp, cp_err)) {
+                    pcache.insert(std::move(sys_cp), /*pinned=*/true);
+                }
+                cur_start = sys_end;
+            }
+
+            const int suffix_len = (int)ids.size() - cur_start;
+            if (!eng.forward_tokens(ids.data() + cur_start, suffix_len, temp > 0.0f,
                                     temp > 0.0f ? &logits : nullptr, &next_id, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
             }
+            committed_ids.insert(committed_ids.end(), ids.begin() + cur_start, ids.end());
             if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             auto t1 = std::chrono::steady_clock::now();
             double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
+
+            // Save prompt-end checkpoint (handles clients like DSH that strip [THINK] on the next turn).
+            if (pcache.enabled() && (int)committed_ids.size() >= pcache.min_tokens() &&
+                (int)committed_ids.size() > prefix_hit && !pcache.has_exact(committed_ids, (int)committed_ids.size())) {
+                NcStateCheckpoint prompt_cp;
+                std::string cp_err;
+                if (eng.save_checkpoint(committed_ids, prompt_cp, cp_err)) {
+                    pcache.insert(std::move(prompt_cp), /*pinned=*/false);
+                }
+            }
+            if (pcache.enabled() && !opts.quiet) {
+                std::fprintf(stderr, "[nc-cache] hit=%d/%zu (%.1f%%, vram_kv=%d, restore=%.1fms) eval=%d pp=%.1fms slots=%zu ram=%.1fMiB\n",
+                             prefix_hit, ids.size(),
+                             ids.empty() ? 0.0 : (100.0 * prefix_hit / (double)ids.size()),
+                             (int)vram_kv_reused, restore_ms, (int)ids.size() - prefix_hit, pp_ms,
+                             pcache.size(), (double)pcache.total_bytes() / (1024.0 * 1024.0));
+            }
+            std::printf("PP %zu %.2f %d\n", ids.size(), pp_ms, prefix_hit);
             std::fflush(stdout);
 
             auto emit_tok = [&](int tid) {
@@ -385,20 +454,23 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
                 if (next_id == TekkenTokenizer::ID_EOS) break;
                 if (gen_cnt >= max_new) break;
                 if (opts.load_mtp) {
+                    const int fed_tok = next_id;
                     std::vector<int> step_toks;
                     bool ok_step = (temp <= 0.0f)
-                        ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
-                        : eng.step_mtp_sample(next_id, opts.mtp_depth, samp, step_toks, err);
+                        ? eng.step_mtp_greedy(fed_tok, opts.mtp_depth, step_toks, err)
+                        : eng.step_mtp_sample(fed_tok, opts.mtp_depth, samp, step_toks, err);
                     if (!ok_step) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         had_err = true;
                         break;
                     }
+                    committed_ids.push_back(fed_tok);
                     bool stop = false;
                     for (size_t si = 0; si < step_toks.size(); ++si) {
                         int tid = step_toks[si];
                         if (si + 1 < step_toks.size()) {
+                            committed_ids.push_back(tid);
                             emit_tok(tid);
                             gen_cnt++;
                             if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { stop = true; break; }
@@ -408,17 +480,30 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
                     }
                     if (stop) break;
                 } else {
-                    if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
+                    const int fed_tok = next_id;
+                    if (!eng.forward_tokens(&fed_tok, 1, temp > 0.0f,
                                             temp > 0.0f ? &logits : nullptr, &next_id, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         had_err = true;
                         break;
                     }
+                    committed_ids.push_back(fed_tok);
                     if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
                 }
             }
             if (!had_err) {
+                // Save turn-end checkpoint (handles verbatim multi-turn history without [THINK] stripping).
+                if (pcache.enabled() && (int)committed_ids.size() == eng.cur_pos() &&
+                    (int)committed_ids.size() >= (int)ids.size() + 8 &&
+                    (int)committed_ids.size() >= pcache.min_tokens() &&
+                    !pcache.has_exact(committed_ids, (int)committed_ids.size())) {
+                    NcStateCheckpoint turn_cp;
+                    std::string cp_err;
+                    if (eng.save_checkpoint(committed_ids, turn_cp, cp_err)) {
+                        pcache.insert(std::move(turn_cp), /*pinned=*/false);
+                    }
+                }
                 auto tg1 = std::chrono::steady_clock::now();
                 double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
                 std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
@@ -537,6 +622,8 @@ int main(int argc, char** argv) {
         else if (a == "--quest-pages") opts.quest_pages = (std::atoi(nx().c_str()) != 0);
         else if (a == "--expert-quant") opts.expert_quant = nx();
         else if (a == "--qtip-sidecar") opts.qtip_sidecar = nx();
+        else if (a == "--prefix-cache-slots") opts.prefix_cache_slots = std::atoi(nx().c_str());
+        else if (a == "--prefix-cache-max-mb") opts.prefix_cache_max_mb = std::atoi(nx().c_str());
         else if (a == "--eval-ppl") eval_ppl_file = nx();
         else if (a == "--eval-logits-out") eval_logits_out = nx();
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();

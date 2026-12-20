@@ -27,7 +27,7 @@
     "--model",
     "C:/Users/dai86/.lmstudio/models/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF/NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf",
     "--max-context",
-    "16384",
+    "65536",
     "--dense-quant",
     "q6all",
     "--stable",

@@ -93,6 +93,8 @@ struct NcEngineOpts {
     bool quest_pages = false;           // Phase 3 Quest non-eviction page-pruned DSA indexer (64-tok pages, active >8K ctx)
     std::string expert_quant = "mxfp4"; // Phase 4 MoE expert format: mxfp4 (default), qtip3_vram_mxfp4_ram (Hybrid), qtip3
     std::string qtip_sidecar;           // Path to .ncqtip ("NCQTIP01") sidecar file
+    int prefix_cache_slots = 4;         // --serve Host-RAM hybrid prefix cache slots (0 disables)
+    int prefix_cache_max_mb = 2048;     // --serve Host-RAM hybrid prefix cache byte budget (MiB)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string cvec_file;              // NCV1 projection after each wide residual write
     float cvec_scale = 1.0f;
@@ -158,6 +160,47 @@ struct NcSampleOpts {
     uint64_t rng_state = 42;
 };
 
+// Complete host-RAM snapshot of NemoChonk's hybrid sequence state (GDP + DSA KV + Quest + MTP).
+struct NcStateCheckpoint {
+    std::vector<int> tokens;
+    int pos = 0;
+    int mtp_pos = 0;
+    bool kv_tq4 = false;
+    bool quest_pages = false;
+
+    struct GdpLayerSnap {
+        std::vector<uint16_t> q_conv, k_conv, v_conv;
+        std::vector<float> ssm;
+    };
+    struct DsaLayerSnap {
+        int len = 0;
+        int n_pages = 0;
+        std::vector<uint32_t> k_q4, v_q4;
+        std::vector<uint16_t> k_scale, v_scale;
+        std::vector<uint16_t> k_cache, v_cache;
+        std::vector<uint16_t> idx_k_cache;
+        std::vector<uint16_t> idx_k_min, idx_k_max;
+    };
+
+    std::vector<GdpLayerSnap> gdp;
+    std::vector<DsaLayerSnap> dsa;      // trunk DSA layers [0..num_dsa_layers-1], plus optional MTP at back
+    std::vector<uint16_t> saved_last_h; // bf16[dim]
+
+    size_t ram_bytes() const {
+        size_t b = tokens.size() * sizeof(int) + saved_last_h.size() * sizeof(uint16_t);
+        for (const auto& g : gdp) {
+            b += (g.q_conv.size() + g.k_conv.size() + g.v_conv.size()) * sizeof(uint16_t);
+            b += g.ssm.size() * sizeof(float);
+        }
+        for (const auto& d : dsa) {
+            b += (d.k_q4.size() + d.v_q4.size()) * sizeof(uint32_t);
+            b += (d.k_scale.size() + d.v_scale.size() + d.k_cache.size() + d.v_cache.size() +
+                  d.idx_k_cache.size() + d.idx_k_min.size() + d.idx_k_max.size()) * sizeof(uint16_t);
+        }
+        return b;
+    }
+};
+
 class NcEngine {
 public:
     NcEngine();
@@ -171,6 +214,10 @@ public:
 
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
+
+    // Save/restore complete hybrid sequence state (GDP + DSA KV + Quest + MTP) for prefix caching.
+    bool save_checkpoint(const std::vector<int>& committed_tokens, NcStateCheckpoint& out, std::string& err);
+    bool restore_checkpoint(const NcStateCheckpoint& cp, bool& kv_reused_in_vram, std::string& err);
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
@@ -214,6 +261,8 @@ private:
     NcPlacementSummary placement_;
     NcStats stats_;
     int cur_pos_ = 0;
+    std::vector<int> live_tokens_;
+    int live_mtp_pos_ = 0;
 };
 
 }  // namespace strata::nemochonk

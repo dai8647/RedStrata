@@ -614,6 +614,7 @@ class NemoChonkEngine:
 
         pp_ms = 0.0
         tg_ms = 0.0
+        cached_tokens = 0
         finished = False
         try:
             while True:
@@ -627,6 +628,11 @@ class NemoChonkEngine:
                     parts = line.split()
                     if len(parts) >= 3:
                         pp_ms = float(parts[2])
+                    if len(parts) >= 4:
+                        try:
+                            cached_tokens = int(parts[3])
+                        except ValueError:
+                            cached_tokens = 0
                 elif line.startswith("TOK "):
                     parts = line.split(" ", 2)
                     tid = int(parts[1])
@@ -637,7 +643,7 @@ class NemoChonkEngine:
                     if len(parts) >= 3:
                         tg_ms = float(parts[2])
                     finished = True
-                    yield ("done", pp_ms, tg_ms)
+                    yield ("done", pp_ms, tg_ms, cached_tokens)
                     return
                 elif line.startswith("ERR "):
                     finished = True
@@ -1044,12 +1050,14 @@ def make_handler(engine: NemoChonkEngine):
                                 )
                             tc_active = False
 
+                        cached_tokens = 0
                         with contextlib.closing(
                             engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed)
                         ) as gen:
                             for ev in gen:
                                 if ev[0] == "done":
                                     pp_ms, tg_ms = ev[1], ev[2]
+                                    cached_tokens = ev[3] if len(ev) > 3 else 0
                                     break
                                 _, tid, piece = ev
                                 if tid == ID_EOS:
@@ -1210,7 +1218,7 @@ def make_handler(engine: NemoChonkEngine):
 
                         tps = (comp_tokens / (tg_ms / 1000.0)) if tg_ms > 0 else 0.0
                         engine._log(
-                            f"[gen] pt={len(prompt_ids)} ct={comp_tokens} pp={pp_ms:.0f}ms tg={tg_ms:.0f}ms ({tps:.2f} tok/s) tc={tc_count}"
+                            f"[gen] pt={len(prompt_ids)} cached={cached_tokens} ct={comp_tokens} pp={pp_ms:.0f}ms tg={tg_ms:.0f}ms ({tps:.2f} tok/s) tc={tc_count}"
                         )
                         send_sse(
                             {
@@ -1223,9 +1231,11 @@ def make_handler(engine: NemoChonkEngine):
                                     "prompt_tokens": len(prompt_ids),
                                     "completion_tokens": comp_tokens,
                                     "total_tokens": len(prompt_ids) + comp_tokens,
+                                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
                                 },
                                 "timings": {
                                     "prompt_n": len(prompt_ids),
+                                    "cache_n": cached_tokens,
                                     "prompt_ms": pp_ms,
                                     "predicted_n": comp_tokens,
                                     "predicted_ms": tg_ms,
@@ -1279,12 +1289,14 @@ def make_handler(engine: NemoChonkEngine):
                             )
                         tc_active = False
 
+                    cached_tokens = 0
                     with contextlib.closing(
                         engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed)
                     ) as gen:
                         for ev in gen:
                             if ev[0] == "done":
                                 pp_ms, tg_ms = ev[1], ev[2]
+                                cached_tokens = ev[3] if len(ev) > 3 else 0
                                 break
                             _, tid, piece = ev
                             if tid == ID_EOS:
@@ -1372,7 +1384,7 @@ def make_handler(engine: NemoChonkEngine):
 
                     tps = (comp_tokens / (tg_ms / 1000.0)) if tg_ms > 0 else 0.0
                     engine._log(
-                        f"[gen] pt={len(prompt_ids)} ct={comp_tokens} pp={pp_ms:.0f}ms tg={tg_ms:.0f}ms ({tps:.2f} tok/s) tc={len(tool_calls_out)}"
+                        f"[gen] pt={len(prompt_ids)} cached={cached_tokens} ct={comp_tokens} pp={pp_ms:.0f}ms tg={tg_ms:.0f}ms ({tps:.2f} tok/s) tc={len(tool_calls_out)}"
                     )
 
                     msg_obj: Dict[str, Any] = {
@@ -1396,9 +1408,11 @@ def make_handler(engine: NemoChonkEngine):
                                 "prompt_tokens": len(prompt_ids),
                                 "completion_tokens": comp_tokens,
                                 "total_tokens": len(prompt_ids) + comp_tokens,
+                                "prompt_tokens_details": {"cached_tokens": cached_tokens},
                             },
                             "timings": {
                                 "prompt_n": len(prompt_ids),
+                                "cache_n": cached_tokens,
                                 "prompt_ms": pp_ms,
                                 "predicted_n": comp_tokens,
                                 "predicted_ms": tg_ms,

@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_unit_test.cpp - Mathematical unit tests for all NemoChonk primitives (CPU + CUDA).
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_prefix_cache.hpp"
 #include "nc_live_cache.hpp"
 #include <atomic>
 #include <chrono>
@@ -1418,6 +1419,45 @@ static bool test_qtip3_cpu_avx2_and_sidecar() {
     return ok;
 }
 
+static bool test_prefix_cache_lru_and_pin() {
+    auto mk = [](std::vector<int> toks) {
+        NcStateCheckpoint cp;
+        cp.pos = (int)toks.size();
+        cp.tokens = std::move(toks);
+        cp.saved_last_h.resize(16, 1);
+        return cp;
+    };
+    NcPrefixCache cache(/*max_slots=*/3, /*max_bytes=*/1 << 20, /*min_tokens=*/4);
+    std::vector<int> sys = {1, 17, 100, 101, 18};
+    std::vector<int> t1 = {1, 17, 100, 101, 18, 3, 200, 4};
+    std::vector<int> t2 = {1, 17, 100, 101, 18, 3, 200, 4, 300, 301, 2};
+    std::vector<int> t3 = {1, 17, 100, 101, 18, 3, 500, 4};
+
+    bool ok = true;
+    ok &= (NcPrefixCache::find_system_header_end(t1, 4) == 5);
+    ok &= (NcPrefixCache::find_system_header_end({1, 2, 3, 4}, 4) == 0);
+    ok &= cache.insert(mk(sys), /*pinned=*/true);
+    ok &= cache.insert(mk(t1), false);
+    ok &= cache.insert(mk(t2), false);
+    // Longest strictly-shorter match for t2 + suffix is t2; for t2 itself is t1; for new chat t3 is sys.
+    std::vector<int> q_t2_next = t2; q_t2_next.push_back(3);
+    const auto* m1 = cache.find_best(q_t2_next);
+    const auto* m2 = cache.find_best(t2);
+    const auto* m3 = cache.find_best(t3);
+    ok &= (m1 && m1->pos == (int)t2.size());
+    ok &= (m2 && m2->pos == (int)t1.size());
+    ok &= (m3 && m3->pos == (int)sys.size());
+    // Inserting a 4th entry must evict oldest unpinned (t2 or t1) while keeping pinned sys alive!
+    ok &= cache.insert(mk(t3), false);
+    ok &= (cache.size() == 3);
+    ok &= cache.has_exact(sys, (int)sys.size());
+    // Short title-gen prompt (< min_tokens) must be rejected and not disturb cache.
+    ok &= !cache.insert(mk({1, 9, 9}), false);
+    ok &= cache.has_exact(sys, (int)sys.size());
+    std::printf("[PASS/CHECK] Hybrid PrefixCache LRU + pinned system header exact=%d\n", int(ok));
+    return ok;
+}
+
 int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if(argc==4 && !std::strcmp(argv[1],"--split-live"))
@@ -1432,6 +1472,7 @@ int main(int argc,char** argv) {
     ok &= test_specter_cost_model();
     ok &= test_frspec_ja_protected_vocab();
     ok &= test_qtip3_cpu_avx2_and_sidecar();
+    ok &= test_prefix_cache_lru_and_pin();
     ok &= test_cvec_project();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
