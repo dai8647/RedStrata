@@ -13,6 +13,7 @@ import contextlib
 import ctypes
 import json
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -616,9 +617,31 @@ class NemoChonkEngine:
         tg_ms = 0.0
         cached_tokens = 0
         finished = False
+        line_q: "queue.Queue[Optional[bytes]]" = queue.Queue()
+
+        def _reader() -> None:
+            try:
+                while True:
+                    raw_ln = proc.stdout.readline()
+                    line_q.put(raw_ln)
+                    if not raw_ln:
+                        break
+                    s = raw_ln.decode("utf-8", errors="replace").strip()
+                    if s.startswith("DONE ") or s.startswith("ERR "):
+                        break
+            except Exception:
+                line_q.put(b"")
+
+        reader_t = threading.Thread(target=_reader, daemon=True)
+        reader_t.start()
+
         try:
             while True:
-                raw = proc.stdout.readline()
+                try:
+                    raw = line_q.get(timeout=15.0)
+                except queue.Empty:
+                    yield ("keepalive",)
+                    continue
                 if not raw:
                     finished = True
                     self._cleanup_proc_only()
@@ -656,8 +679,8 @@ class NemoChonkEngine:
                 timer.start()
                 drained_ok = False
                 try:
-                    while proc.stdout:
-                        raw = proc.stdout.readline()
+                    while True:
+                        raw = line_q.get()
                         if not raw:
                             break
                         line = raw.decode("utf-8", errors="replace").strip()
@@ -1055,6 +1078,10 @@ def make_handler(engine: NemoChonkEngine):
                             engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed)
                         ) as gen:
                             for ev in gen:
+                                if ev[0] == "keepalive":
+                                    self.wfile.write(b": keepalive\n\n")
+                                    self.wfile.flush()
+                                    continue
                                 if ev[0] == "done":
                                     pp_ms, tg_ms = ev[1], ev[2]
                                     cached_tokens = ev[3] if len(ev) > 3 else 0
@@ -1294,6 +1321,8 @@ def make_handler(engine: NemoChonkEngine):
                         engine.generate(prompt_ids, max_tokens, temp, top_p, min_p, top_k, seed)
                     ) as gen:
                         for ev in gen:
+                            if ev[0] == "keepalive":
+                                continue
                             if ev[0] == "done":
                                 pp_ms, tg_ms = ev[1], ev[2]
                                 cached_tokens = ev[3] if len(ev) > 3 else 0

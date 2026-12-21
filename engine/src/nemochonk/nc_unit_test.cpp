@@ -1427,8 +1427,10 @@ static bool test_prefix_cache_lru_and_pin() {
         cp.saved_last_h.resize(16, 1);
         return cp;
     };
-    NcPrefixCache cache(/*max_slots=*/3, /*max_bytes=*/1 << 20, /*min_tokens=*/4);
+    NcPrefixCache cache(/*max_slots=*/4, /*max_bytes=*/1 << 20, /*min_tokens=*/4, /*max_pinned=*/2);
     std::vector<int> sys = {1, 17, 100, 101, 18};
+    std::vector<int> sys_alt = {1, 17, 200, 201, 18};
+    std::vector<int> t1_m1 = {1, 17, 100, 101, 18, 3, 200};
     std::vector<int> t1 = {1, 17, 100, 101, 18, 3, 200, 4};
     std::vector<int> t2 = {1, 17, 100, 101, 18, 3, 200, 4, 300, 301, 2};
     std::vector<int> t3 = {1, 17, 100, 101, 18, 3, 500, 4};
@@ -1437,24 +1439,27 @@ static bool test_prefix_cache_lru_and_pin() {
     ok &= (NcPrefixCache::find_system_header_end(t1, 4) == 5);
     ok &= (NcPrefixCache::find_system_header_end({1, 2, 3, 4}, 4) == 0);
     ok &= cache.insert(mk(sys), /*pinned=*/true);
-    ok &= cache.insert(mk(t1), false);
+    ok &= cache.insert(mk(sys_alt), /*pinned=*/true); // dual-pin: must NOT unpin sys!
+    ok &= cache.insert(mk(t1_m1), false);
     ok &= cache.insert(mk(t2), false);
-    // Longest strictly-shorter match for t2 + suffix is t2; for t2 itself is t1; for new chat t3 is sys.
+    // Exact retry of t1 hits t1_m1 (N-1 / N)!
+    const auto* m_retry = cache.find_best(t1);
+    ok &= (m_retry && m_retry->pos == (int)t1_m1.size());
+    // Longest strictly-shorter match for t2 + suffix is t2; for new chat t3 is sys.
     std::vector<int> q_t2_next = t2; q_t2_next.push_back(3);
     const auto* m1 = cache.find_best(q_t2_next);
-    const auto* m2 = cache.find_best(t2);
     const auto* m3 = cache.find_best(t3);
     ok &= (m1 && m1->pos == (int)t2.size());
-    ok &= (m2 && m2->pos == (int)t1.size());
     ok &= (m3 && m3->pos == (int)sys.size());
-    // Inserting a 4th entry must evict oldest unpinned (t2 or t1) while keeping pinned sys alive!
+    // Inserting another unpinned entry must evict oldest unpinned while keeping BOTH pinned headers alive!
     ok &= cache.insert(mk(t3), false);
-    ok &= (cache.size() == 3);
+    ok &= (cache.size() == 4);
     ok &= cache.has_exact(sys, (int)sys.size());
+    ok &= cache.has_exact(sys_alt, (int)sys_alt.size());
     // Short title-gen prompt (< min_tokens) must be rejected and not disturb cache.
     ok &= !cache.insert(mk({1, 9, 9}), false);
     ok &= cache.has_exact(sys, (int)sys.size());
-    std::printf("[PASS/CHECK] Hybrid PrefixCache LRU + pinned system header exact=%d\n", int(ok));
+    std::printf("[PASS/CHECK] Hybrid PrefixCache LRU + dual-pin + N-1 retry exact=%d\n", int(ok));
     return ok;
 }
 

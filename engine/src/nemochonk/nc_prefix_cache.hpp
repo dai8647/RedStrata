@@ -20,8 +20,9 @@ public:
         size_t bytes = 0;
     };
 
-    explicit NcPrefixCache(int max_slots = 4, size_t max_bytes = size_t(2048) << 20, int min_tokens = 256)
-        : max_slots_(max_slots), max_bytes_(max_bytes), min_tokens_(min_tokens) {}
+    explicit NcPrefixCache(int max_slots = 6, size_t max_bytes = size_t(2048) << 20,
+                           int min_tokens = 256, int max_pinned = 2)
+        : max_slots_(max_slots), max_bytes_(max_bytes), min_tokens_(min_tokens), max_pinned_(max_pinned) {}
 
     bool enabled() const { return max_slots_ > 0 && max_bytes_ > 0; }
     int min_tokens() const { return min_tokens_; }
@@ -63,7 +64,8 @@ public:
         return false;
     }
 
-    // Insert a checkpoint into the LRU cache. At most one entry is pinned (the latest system+tools boundary).
+    // Insert a checkpoint into the LRU cache. Up to max_pinned_ entries stay pinned
+    // (e.g. main agent system+tools header AND tool-less compaction header coexist without evicting each other).
     bool insert(NcStateCheckpoint&& cp, bool pinned) {
         if (!enabled() || (int)cp.tokens.size() < min_tokens_) return false;
         const size_t nb = cp.ram_bytes();
@@ -74,8 +76,8 @@ public:
             if (e.cp.tokens.size() == cp.tokens.size() &&
                 std::memcmp(e.cp.tokens.data(), cp.tokens.data(), cp.tokens.size() * sizeof(int)) == 0) {
                 e.last_use = ++clock_;
-                if (pinned) {
-                    unpin_others(&e);
+                if (pinned && !e.pinned) {
+                    enforce_pinned_limit(max_pinned_ - 1, &e);
                     e.pinned = true;
                 }
                 return true;
@@ -83,8 +85,7 @@ public:
         }
 
         if (pinned) {
-            // Keep at most one pinned slot; demote any older pinned slot to normal LRU.
-            unpin_others(nullptr);
+            enforce_pinned_limit(max_pinned_ - 1, nullptr);
         }
 
         // Evict until within slot count and byte budget.
@@ -119,9 +120,22 @@ public:
     }
 
 private:
-    void unpin_others(const Entry* keep) {
-        for (auto& e : entries_) {
-            if (&e != keep) e.pinned = false;
+    void enforce_pinned_limit(int keep_max, const Entry* exclude) {
+        int lim = std::max(0, keep_max);
+        while (true) {
+            int count = 0;
+            int oldest_idx = -1;
+            uint64_t oldest_use = UINT64_MAX;
+            for (int i = 0; i < (int)entries_.size(); ++i) {
+                if (&entries_[(size_t)i] == exclude || !entries_[(size_t)i].pinned) continue;
+                count++;
+                if (entries_[(size_t)i].last_use < oldest_use) {
+                    oldest_use = entries_[(size_t)i].last_use;
+                    oldest_idx = i;
+                }
+            }
+            if (count <= lim || oldest_idx < 0) break;
+            entries_[(size_t)oldest_idx].pinned = false;
         }
     }
 
@@ -138,9 +152,10 @@ private:
         return vic;
     }
 
-    int max_slots_ = 4;
+    int max_slots_ = 6;
     size_t max_bytes_ = size_t(2048) << 20;
     int min_tokens_ = 256;
+    int max_pinned_ = 2;
     uint64_t clock_ = 0;
     size_t total_bytes_ = 0;
     std::vector<Entry> entries_;

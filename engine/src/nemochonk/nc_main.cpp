@@ -188,7 +188,7 @@ void print_usage() {
         "  --quest-pages 0|1      Phase 3 Quest 64-tok page-pruned DSA indexer for >8K long context (default: 0)\n"
         "  --expert-quant MODE    Phase 4 MoE expert format: mxfp4 (default), qtip3_vram_mxfp4_ram (Hybrid), qtip3\n"
         "  --qtip-sidecar FILE    Path to .ncqtip (NCQTIP01) sidecar file for --expert-quant\n"
-        "  --prefix-cache-slots N Host-RAM hybrid prefix cache slots in --serve (default: 4, 0=off)\n"
+        "  --prefix-cache-slots N Host-RAM hybrid prefix cache slots in --serve (default: 6, 0=off)\n"
         "  --prefix-cache-max-mb M Host-RAM hybrid prefix cache budget in MiB (default: 2048)\n"
         "  --eval-ppl FILE        Compute teacher-forced NLL/PPL on raw text file\n"
         "  --eval-logits-out FILE Dump per-token top-512 (id, logprob) binary for exact KL divergence\n"
@@ -404,6 +404,31 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
                 cur_start = sys_end;
             }
 
+            // Save prompt-end checkpoint at (ids.size() - 1) so BOTH:
+            //   (a) next turn (even if DSH strips [THINK]) hits (N-1)/N2, AND
+            //   (b) an exact retry of the same N-token prompt hits (N-1)/N (99.998%) instead of re-prefilling!
+            const int prompt_cp_pos = (int)ids.size() - 1;
+            const bool want_prompt_cp =
+                pcache.enabled() &&
+                prompt_cp_pos >= pcache.min_tokens() &&
+                prompt_cp_pos > cur_start &&
+                !pcache.has_exact(ids, prompt_cp_pos);
+            if (want_prompt_cp) {
+                if (!eng.forward_tokens(ids.data() + cur_start, prompt_cp_pos - cur_start,
+                                        false, nullptr, nullptr, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                committed_ids.insert(committed_ids.end(), ids.begin() + cur_start, ids.begin() + prompt_cp_pos);
+                NcStateCheckpoint prompt_cp;
+                std::string cp_err;
+                if (eng.save_checkpoint(committed_ids, prompt_cp, cp_err)) {
+                    pcache.insert(std::move(prompt_cp), /*pinned=*/false);
+                }
+                cur_start = prompt_cp_pos;
+            }
+
             const int suffix_len = (int)ids.size() - cur_start;
             if (!eng.forward_tokens(ids.data() + cur_start, suffix_len, temp > 0.0f,
                                     temp > 0.0f ? &logits : nullptr, &next_id, err)) {
@@ -415,16 +440,6 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
             if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             auto t1 = std::chrono::steady_clock::now();
             double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-            // Save prompt-end checkpoint (handles clients like DSH that strip [THINK] on the next turn).
-            if (pcache.enabled() && (int)committed_ids.size() >= pcache.min_tokens() &&
-                (int)committed_ids.size() > prefix_hit && !pcache.has_exact(committed_ids, (int)committed_ids.size())) {
-                NcStateCheckpoint prompt_cp;
-                std::string cp_err;
-                if (eng.save_checkpoint(committed_ids, prompt_cp, cp_err)) {
-                    pcache.insert(std::move(prompt_cp), /*pinned=*/false);
-                }
-            }
             if (pcache.enabled() && !opts.quiet) {
                 std::fprintf(stderr, "[nc-cache] hit=%d/%zu (%.1f%%, vram_kv=%d, restore=%.1fms) eval=%d pp=%.1fms slots=%zu ram=%.1fMiB\n",
                              prefix_hit, ids.size(),
