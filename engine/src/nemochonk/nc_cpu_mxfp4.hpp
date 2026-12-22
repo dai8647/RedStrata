@@ -58,6 +58,14 @@ struct CpuQ8 {
 void pack_cpu_q8(const float*, CpuQ8*, int) noexcept;
 void dot_cpu_q8(const uint8_t*, const uint8_t*, const CpuQ8* const*, int, int, float*) noexcept;
 void dot_cpu_q8_4rows(const uint8_t*, size_t, const uint8_t*, size_t, const CpuQ8* const*, int, int, float*) noexcept;
+void nc_clamped_relu2_avx2_impl(float* x, int n, float clamp_scale) noexcept;
+void nc_mxfp4_rows_sparse_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
+                                    const uint8_t* scale_base, size_t scale_stride,
+                                    int nrows, int K, const float* x, float* out) noexcept;
+void nc_mxfp4_rows_sparse_multi_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
+                                          const uint8_t* scale_base, size_t scale_stride,
+                                          int nrows, int K, const float* const* x_ptrs,
+                                          int cnt, float* out_row_major) noexcept;
 #endif
 void nc_qtip_had128_su_cpu(const float* src, const float* su, float* dst, int K) noexcept;
 void nc_qtip_gemv_scalar_ref(const uint32_t* W_trellis, const uint16_t* sv_fp16,

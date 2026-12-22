@@ -276,4 +276,11 @@ void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
 // then issues `__threadfence_system()` before subsequent reads of `dst_mapped`.
 void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream);
 
+// ---- Phase 5 & 6 Unit Test Entry Points (HIP Wave32 WMMA MoE, Q6 GEMM & Fused GDP) ----
+bool nc_test_hip_mxfp4_wmma_parity(double& out_cos, double& out_max_abs);
+bool nc_test_hip_qtip3_wmma_parity(double& out_cos, double& out_max_abs);
+bool nc_test_hip_gdp_fused_parity(double& out_max_abs, bool& out_conv_exact);
+bool nc_test_hip_q6_b32_wmma_parity(double& out_cos, double& out_max_abs);
+bool nc_test_hip_gdp_prefill_and_zero_hist(double& out_prefill_max_abs, double& out_verify_max_abs, double& out_commit_max_abs);
+
 }  // namespace strata::nemochonk

@@ -40,17 +40,25 @@ std::vector<int> parse_csv_ints(const std::string& s) {
 
 int sample_logits(const std::vector<float>& logits, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int V = (int)logits.size();
+    auto safe_l = [&](int i) -> float {
+        const float v = logits[(size_t)i];
+        return std::isfinite(v) ? v : -1e30f;
+    };
     if (temp <= 0.0f) {
         int best = 0;
-        float bv = logits[0];
+        float bv = safe_l(0);
         for (int i = 1; i < V; ++i) {
-            if (logits[(size_t)i] > bv) { bv = logits[(size_t)i]; best = i; }
+            const float v = safe_l(i);
+            if (v > bv) { bv = v; best = i; }
         }
         return best;
     }
 
-    float max_l = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
+    float max_l = safe_l(0);
+    for (int i = 1; i < V; ++i) {
+        const float v = safe_l(i);
+        if (v > max_l) max_l = v;
+    }
     const float inv_t = 1.0f / temp;
 
     // Pre-filter candidates using min_p in log-space for fast O(V) sampling over 262k vocab
@@ -61,12 +69,16 @@ int sample_logits(const std::vector<float>& logits, float temp, float top_p, flo
     std::vector<std::pair<float, int>> cands;
     cands.reserve(4096);
     for (int i = 0; i < V; ++i) {
-        float l = logits[(size_t)i];
+        float l = safe_l(i);
         if (l >= min_logit_cut) cands.push_back({l, i});
     }
     if (cands.empty()) {
         int best = 0;
-        for (int i = 1; i < V; ++i) if (logits[(size_t)i] > logits[(size_t)best]) best = i;
+        float bv = safe_l(0);
+        for (int i = 1; i < V; ++i) {
+            const float v = safe_l(i);
+            if (v > bv) { bv = v; best = i; }
+        }
         return best;
     }
 

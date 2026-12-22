@@ -230,3 +230,27 @@ Eliminates **152 WDDM launches & transfers per decode step** (`~60,000` per 512 
 | `--bench --pp 512` (warm Rep 2) | `131.43 tok/s` | **`157.63 tok/s`** | **+19.9%** |
 | `--bench --tg 256` (warm Rep 2, VRAM hit / MTP acc) | `50.18 tok/s` (`63.1%` / `72.8%`) | **`53.79 tok/s` (`75.0%` / `75.5%`)** | **+7.2%** (`+11.9 pt` hit, `+2.7 pt` MTP) |
 | HTTP E2E Tekken v15 Tool Calling (Turn 1 / Turn 2) | `41.38` / `45.66 tok/s` | **`50.88` / `51.53 tok/s`** | **+23.0% / +12.9%**, 10/10 JSON-exact |
+
+
+### Phase 5–8A: RDNA3 Wave32 WMMA Prefill + Layer-First Macro Chunking (`1,010–1,107 tok/s` Prefill @ PCIe 3.0) + Zero-Hist GDP & `NT_M=8` (2026-12-21..22)
+
+Breakthrough prefill and long-context decode acceleration for `strata-nemochonk` on a single **RX 7800 XT 16 GB (`gfx1101`) + Ryzen 5 5500 (PCIe 3.0 x16)** — raising real-world prefill **6.8×** (`~160 -> 1,012–1,107 tok/s`) with **zero extra VRAM** (`--vram-reserve-gb 3.0`, `128K` context, no `hipGraph`):
+
+- **Phase 5 — Wave32 WMMA Grouped MoE + Layer-First Prefill + MTP `kv_only` + Fused GDP (`nc_hip_wmma_moe.cuh`, `nc_hip_gdp_fused.cuh`, `nc_hip_wmma_gemm.cuh`)**:
+  - Native RDNA3 Wave32 INT8 WMMA (`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`) for MXFP4 & Dense `Q6_B32`, and on-the-fly Trellis decode → Wave32 BF16 WMMA (`__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32`) for QTIP 3.0bit (`cos=0.999993`) with deterministic CSR scatter-add.
+  - Layer-First Macro Chunking amortizes cold-expert PCIe 3.0 H2D across up to `16,384` tokens per layer using existing `g.slab[0..1]` (zero cross-layer slot borrowing), while `run_mtp_batch` uses `kv_only=true` early return during prefill (`-90%` MTP prefill overhead).
+  - Wave32 Fused GDP `T=1..8` (`4 -> 1` kernel launch per GDP layer, bit-exact conv history) + AVX2 Eigen rational `tanh8` & 256-entry E8M0 LUT for CPU cold experts.
+- **Phase 6 — `H_streams` Async Copy Overlap + Zero-Hist GDP Verify (`nc_gdp_prefill_hip.cuh`)**:
+  - Overlaps `H_streams` PCIe transfers with compute and eliminates `106.5 MiB` of GDP verify history buffers (`+2` resident QTIP3 slots/layer).
+- **Phase 7 — QTIP3 WMMA `NT_M=8` (`KT=128`) + True Double-Buffered Cold Slab Prefetch**:
+  - Doubles QTIP3 WMMA token tile width to `128` pairs/CTA (`KT=128`) and hides cold-expert PCIe H2D behind compute across slabs.
+- **Phase 8A — `macro_cap=16384` 1-Pass Long Prefill + QTIP3 Scratch Budget Fix + NaN/Inf Logit Guard**:
+  - Raises Layer-First `macro_cap` to `16,384` (1-pass `pp10240 -> 1,046.7 tok/s`), fixes QTIP3 scratch accounting, and guards sampling logits against NaN/Inf.
+
+| Live Production 128K Workload (RX 7800 XT 16 GB, PCIe 3.0, QTIP3 Hybrid) | Prompt / Cached | Fresh Prefill | Prefill Time | **Prefill Speed** | **Decode (`tg`)** |
+|---|---:|---:|---:|---:|---:|
+| Multi-turn Tool Agent (25K ctx) | 25,336 / 11,624 | 13,712 tok | 13.54 s | **1,012.9 tok/s** | **62.41 tok/s** |
+| Multi-turn Tool Agent (41K ctx) | 41,189 / 25,852 | 15,337 tok | 13.86 s | **1,106.6 tok/s** | **57.80 tok/s** |
+| Cold 57K Long Prompt (`cached=0`) | 57,044 / 0 | 57,044 tok | 52.95 s | **1,077.2 tok/s** | **51.83 tok/s** |
+| Cold 63.5K Long Prompt (`cached=0`) | 63,545 / 0 | 63,545 tok | 58.25 s | **1,090.9 tok/s** | **52.09 tok/s** |
+| Warm Prefix-Cached Turn (25.8K ctx) | 25,853 / 25,335 | 518 tok | 1.59 s | — | **69.77 tok/s** |

@@ -40,7 +40,7 @@
     "--cpu-threads",
     "6",
     "--chunk",
-    "256",
+    "512",
     "--stage-min",
     "16",
     "--stage-batch",

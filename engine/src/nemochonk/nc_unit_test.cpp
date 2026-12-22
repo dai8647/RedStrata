@@ -1463,6 +1463,109 @@ static bool test_prefix_cache_lru_and_pin() {
     return ok;
 }
 
+static bool test_phase5_cpu_sparse_avx2_and_gpu_wmma() {
+    bool ok = true;
+    // 1. CPU Sparse MXFP4 AVX2 (single + multi-RHS M=1..4 with 85.6% ReLU^2 sparsity) vs dense reference
+    {
+        std::mt19937 rng(55555);
+        const int H = 768, I = 4096;
+        const size_t w2p = (size_t)H * (I / 2), w2s = (size_t)H * (I / 32);
+        std::vector<uint8_t> h_w2p(w2p), h_w2s(w2s);
+        for (auto& b : h_w2p) b = (uint8_t)(rng() & 0xFF);
+        for (auto& b : h_w2s) b = (uint8_t)(120 + (rng() % 8));
+
+        std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+        std::normal_distribution<float> nd(0.0f, 1.5f);
+        std::vector<float> x_buf(4 * I, 0.0f);
+        for (int m = 0; m < 4; ++m) {
+            for (int k = 0; k < I; ++k) {
+                if (ud(rng) > 0.856f) x_buf[(size_t)m * I + k] = std::abs(nd(rng));
+            }
+        }
+        const float* x_ptrs[4] = { x_buf.data(), x_buf.data() + I, x_buf.data() + 2 * I, x_buf.data() + 3 * I };
+        std::vector<float> ref1(H), sp1(H), ref4(H * 4), sp4(H * 4);
+        for (int r = 0; r < H; ++r) {
+            ref1[r] = mxfp4_dot_f32_avx2(h_w2p.data() + (size_t)r * (I / 2), h_w2s.data() + (size_t)r * (I / 32), x_ptrs[0], I);
+            for (int m = 0; m < 4; ++m) {
+                ref4[r * 4 + m] = mxfp4_dot_f32_avx2(h_w2p.data() + (size_t)r * (I / 2), h_w2s.data() + (size_t)r * (I / 32), x_ptrs[m], I);
+            }
+        }
+        double err1 = 0.0, err4 = 0.0;
+#if defined(NC_HAVE_AVX2_TU)
+        if (nc_cpu_has_avx2()) {
+            nc_mxfp4_rows_sparse_avx2_impl(h_w2p.data(), I / 2, h_w2s.data(), I / 32, H, I, x_ptrs[0], sp1.data());
+            nc_mxfp4_rows_sparse_multi_avx2_impl(h_w2p.data(), I / 2, h_w2s.data(), I / 32, H, I, x_ptrs, 4, sp4.data());
+            for (int r = 0; r < H; ++r) err1 = std::max(err1, std::abs((double)ref1[r] - sp1[r]));
+            for (size_t i = 0; i < ref4.size(); ++i) err4 = std::max(err4, std::abs((double)ref4[i] - sp4[i]));
+
+            // Also verify AVX2 clamped ReLU^2 vs scalar
+            std::vector<float> act_a(256), act_b(256);
+            for (int i = 0; i < 256; ++i) act_a[i] = act_b[i] = (i - 128) * 0.25f;
+            nc_clamped_relu2_avx2_impl(act_a.data(), 256, 16.0f);
+            double err_act = 0.0;
+            for (int i = 0; i < 256; ++i) {
+                float v = act_b[i], ref_v = 0.0f;
+                if (v > 0.0f) {
+                    float c = bf16_to_f32(f32_to_bf16(16.0f * std::tanh(v / 16.0f)));
+                    ref_v = c > 0.0f ? bf16_to_f32(f32_to_bf16(c * c)) : 0.0f;
+                }
+                err_act = std::max(err_act, std::abs((double)act_a[i] - ref_v));
+            }
+            bool ok_cpu = (err1 < 1e-4 && err4 < 1e-4 && err_act < 1e-4);
+            ok &= ok_cpu;
+            std::printf("[%s] Phase 5 CPU Sparse MXFP4 AVX2 + tanh8: err1=%.3e err4=%.3e act_err=%.3e\n",
+                        ok_cpu ? "PASS" : "FAIL", err1, err4, err_act);
+        }
+#endif
+    }
+
+    // 2. GPU MXFP4 Bucketed INT8 WMMA parity (NT_M=1,2,4)
+    {
+        double cos_v = 0, mabs = 0;
+        bool ok_mx = nc_test_hip_mxfp4_wmma_parity(cos_v, mabs);
+        ok &= ok_mx;
+        std::printf("[%s] Phase 5 HIP MXFP4 Bucketed INT8 WMMA (NT_M=1/2/4): cos=%.6f max_abs=%.4e\n",
+                    ok_mx ? "PASS" : "FAIL", cos_v, mabs);
+    }
+
+    // 3. GPU QTIP 3.0bit Bucketed BF16 WMMA parity (NT_M=1,4)
+    {
+        double cos_v = 0, mabs = 0;
+        bool ok_qt = nc_test_hip_qtip3_wmma_parity(cos_v, mabs);
+        ok &= ok_qt;
+        std::printf("[%s] Phase 5 HIP QTIP3 Bucketed BF16 WMMA (NT_M=1/4): cos=%.6f max_abs=%.4e\n",
+                    ok_qt ? "PASS" : "FAIL", cos_v, mabs);
+    }
+
+    // 4. GPU Fused Wave32 GDP T=4 parity + bit-exact conv history
+    {
+        double mabs = 0; bool conv_exact = false;
+        bool ok_gdp = nc_test_hip_gdp_fused_parity(mabs, conv_exact);
+        ok &= ok_gdp;
+        std::printf("[%s] Phase 5 HIP Fused GDP T=4: max_abs=%.4e conv_hist_exact=%d\n",
+                    ok_gdp ? "PASS" : "FAIL", mabs, int(conv_exact));
+    }
+
+    // 5. Phase 6A-1: Direct Wave32 INT8 WMMA Q6_B32 GEMM parity (16x64, 64x64+relu2, 128x128)
+    {
+        double cos_v = 0, mabs = 0;
+        bool ok_q6 = nc_test_hip_q6_b32_wmma_parity(cos_v, mabs);
+        ok &= ok_q6;
+        std::printf("[%s] Phase 6A-1 HIP Q6_B32 INT8 WMMA GEMM (16x64/64x64/128x128): cos=%.6f max_abs=%.4e\n",
+                    ok_q6 ? "PASS" : "FAIL", cos_v, mabs);
+    }
+
+    // 6. Phase 6B: Zero-WY GDP Prompt Prefill + Zero-History MTP Verify/Commit parity
+    {
+        double pre_abs = 0, ver_abs = 0, com_abs = 0;
+        bool ok_6b = nc_test_hip_gdp_prefill_and_zero_hist(pre_abs, ver_abs, com_abs);
+        ok &= ok_6b;
+        std::printf("[%s] Phase 6B HIP GDP Zero-WY Prefill + Zero-Hist Verify/Commit: prefill=%.4e verify=%.4e commit=%.4e\n",
+                    ok_6b ? "PASS" : "FAIL", pre_abs, ver_abs, com_abs);
+    }
+    return ok;
+}
+
 int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if(argc==4 && !std::strcmp(argv[1],"--split-live"))
@@ -1470,6 +1573,7 @@ int main(int argc,char** argv) {
     if(argc==4 && !std::strcmp(argv[1],"--split-refill"))
         return test_split_refill(argv[2],argv[3]) ? 0 : 1;
     bool ok = true;
+    ok &= test_phase5_cpu_sparse_avx2_and_gpu_wmma();
     ok &= test_live_cache();
     ok &= test_fp8_e4m3fn_roundtrip();
     ok &= test_mapped_cpu_add_sync();

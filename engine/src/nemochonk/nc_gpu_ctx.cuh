@@ -172,6 +172,8 @@ struct GdpState {
     __nv_bfloat16* k_conv_hist = nullptr;
     __nv_bfloat16* v_conv_hist = nullptr;
     float* ssm_hist = nullptr;
+    // Phase 6B-2: Zero-History MTP verify fused buffer [4, 18528] (148 KiB/layer vs 3.55 MiB/layer)
+    __nv_bfloat16* ver_fused = nullptr;
 };
 
 struct DsaCache {
@@ -240,6 +242,10 @@ struct GpuCtx {
     cublasHandle_t cublas = nullptr;
     cublasHandle_t wy_handle = nullptr;
     sm86::gdp::Block* wy_blocks = nullptr;
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_gdp_prefill::GdpCommitDesc* d_gdp_commit_descs = nullptr;
+    int n_gdp_commit_descs = 0;
+#endif
     size_t wy_bytes = 0, arena_bytes = 0, allocated = 0;
     size_t scratch = 0, block_bytes = 0, head_bytes = 0, draft_bytes = 0;
     cudaEvent_t hot_start = nullptr, hot_end = nullptr;
@@ -254,9 +260,17 @@ struct GpuCtx {
 
     // Reusable scratch for FP8->BF16 dequant (sm_80+) OR Turing sm_75 BF16->FP16 TC prefill fallback
     __nv_bfloat16* d_fp8_deq = nullptr;
+    size_t fp8_deq_bytes = 0;
     size_t max_fp8_elems = 0;
     size_t max_linear_elems = 0;
     size_t max_linear_io = 0;
+
+    // Phase 5: Ring of pinned host buffers for zero-stall Wave32 WMMA worklist upload
+    static constexpr int WMMA_META_RING = 16;
+    int*        h_wmma_meta_ring[WMMA_META_RING] = {};
+    cudaEvent_t wmma_meta_ev[WMMA_META_RING] = {};
+    size_t      wmma_meta_cap_ints = 0;
+    int         wmma_meta_cur = 0;
 
     // Pinned host staging ring for truly non-blocking PCIe H2D LRU promotions on copy_stream
     uint8_t*    h_promo_ring[PROMO_RING] = {};
@@ -376,6 +390,11 @@ struct GpuCtx {
             if (promo_ring_ev[i]) { cudaEventDestroy(promo_ring_ev[i]); promo_ring_ev[i] = nullptr; }
             if (h_promo_ring[i])  { cudaFreeHost(h_promo_ring[i]); h_promo_ring[i] = nullptr; }
         }
+        for (int i = 0; i < WMMA_META_RING; ++i) {
+            if (wmma_meta_ev[i])     { cudaEventDestroy(wmma_meta_ev[i]); wmma_meta_ev[i] = nullptr; }
+            if (h_wmma_meta_ring[i]) { cudaFreeHost(h_wmma_meta_ring[i]); h_wmma_meta_ring[i] = nullptr; }
+        }
+        wmma_meta_cap_ints = 0;
         for(int i=0;i<2;i++){
             if(ready[i])cudaEventDestroy(ready[i]);
             if(used[i])cudaEventDestroy(used[i]);

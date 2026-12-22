@@ -102,6 +102,61 @@
 
         if (w.has_fused_in) {
             nc_linear(g.cublas, x_in, g.prepared(w.w_fused_in,GpuCtx::Slot::Attn,T), g.d_gdp_fused, T, g.d_fp8_deq, g.stream);
+#if defined(__HIP_PLATFORM_AMD__)
+            const bool hip_gdp_shape_ok = (cfg.gdp_n_v_heads == 24 && cfg.gdp_qk_head_dim == 128 &&
+                                           cfg.gdp_v_head_dim == 64 && cfg.gdp_num_householder == 3);
+            // Phase 6B-2: Zero-History MTP Verify Read-Only path (saves ~107 MiB VRAM across 32 GDP layers)
+            if (split_fast && record_gdp_hist && T >= 1 && T <= 6 && hip_gdp_shape_ok &&
+                st.ver_fused != nullptr && st.ssm_hist == nullptr) {
+                cudaMemcpyAsync(st.ver_fused, g.d_gdp_fused,
+                                (size_t)T * hip_gdp_prefill::FUSED_STRIDE * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, g.stream);
+                hip_gdp_prefill::GdpCommitDesc desc{
+                    st.ver_fused, w.q_conv1d, w.k_conv1d, w.v_conv1d,
+                    w.A_log, w.dt_bias, st.q_conv, st.k_conv, st.v_conv, st.ssm
+                };
+                hip_gdp_prefill::launch_gdp_verify_ro(
+                    desc, w.o_norm, g.d_gdp_o, g.d_gdp_onorm,
+                    T, dd, cfg.gdp_decay_lower_bound, cfg.norm_eps, g.stream);
+                nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream);
+                return;
+            }
+            // Phase 6B-1: Zero-WY Prompt Prefill path (no rocBLAS, 0 B WY workspace, in-place conv + scan)
+            if ((rank >= 0 || split_fast) && T > 8 && !record_gdp_hist && hip_gdp_shape_ok &&
+                hip_gdp_prefill::prompt_enabled() && g.slot(GpuCtx::Slot::Gdp, T) == nullptr) {
+                hip_gdp_prefill::launch_gdp_prefill_prompt(
+                    g.d_gdp_fused,
+                    w.q_conv1d, w.k_conv1d, w.v_conv1d,
+                    w.A_log, w.dt_bias, w.o_norm,
+                    st.q_conv, st.k_conv, st.v_conv, st.ssm,
+                    g.d_gdp_o, g.d_gdp_onorm, g.d_gdp_k_c,
+                    T, dd, cfg.gdp_decay_lower_bound, cfg.norm_eps, g.stream);
+                if (split_fast) nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream);
+                else nc_linear_f32(g.cublas, g.d_gdp_onorm, g.prepared(w.wo, GpuCtx::Slot::Gdp, T), partial, T, g.d_fp8_deq, g.stream);
+                return;
+            }
+            if ((rank >= 0 || split_fast) && T <= 8 && hip_gdp::fused_gdp_enabled() &&
+                cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 && cfg.gdp_num_householder == 3 &&
+                g.slot(GpuCtx::Slot::Gdp, T) == nullptr) {
+                const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
+                hip_gdp::launch_hip_gdp_fused(
+                    g.d_gdp_fused, T,
+                    st.q_conv, w.q_conv1d,
+                    st.k_conv, w.k_conv1d,
+                    st.v_conv, w.v_conv1d,
+                    w.A_log, w.dt_bias, st.ssm,
+                    w.o_norm, g.d_gdp_onorm,
+                    dd, cfg.gdp_decay_lower_bound, cfg.norm_eps,
+                    rec ? st.q_conv_hist : nullptr,
+                    rec ? st.k_conv_hist : nullptr,
+                    rec ? st.v_conv_hist : nullptr,
+                    rec ? st.ssm_hist : nullptr,
+                    g.stream);
+                if (split_fast) nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream);
+                else nc_linear_f32(g.cublas, g.d_gdp_onorm, g.prepared(w.wo, GpuCtx::Slot::Gdp, T), partial, T, g.d_fp8_deq, g.stream);
+                return;
+            }
+#endif
             if (T == 1) {
                 p_q = g.d_gdp_fused;
                 p_k = p_q + dq;
@@ -165,8 +220,247 @@
                                     cudaMemcpyHostToDevice,g.stream));
     }
 
+    bool ensure_wmma_meta_ring(GpuCtx& g, size_t need_ints) {
+        if (g.wmma_meta_cap_ints >= need_ints && g.h_wmma_meta_ring[0] != nullptr) return true;
+        for (int i = 0; i < GpuCtx::WMMA_META_RING; ++i) {
+            if (g.wmma_meta_ev[i]) { cudaEventSynchronize(g.wmma_meta_ev[i]); cudaEventDestroy(g.wmma_meta_ev[i]); g.wmma_meta_ev[i] = nullptr; }
+            if (g.h_wmma_meta_ring[i]) { cudaFreeHost(g.h_wmma_meta_ring[i]); g.h_wmma_meta_ring[i] = nullptr; }
+        }
+        size_t cap = std::max(need_ints, (size_t)65536);
+        for (int i = 0; i < GpuCtx::WMMA_META_RING; ++i) {
+            if (cudaMallocHost(&g.h_wmma_meta_ring[i], cap * sizeof(int)) != cudaSuccess) return false;
+            if (cudaEventCreateWithFlags(&g.wmma_meta_ev[i], cudaEventDisableTiming) != cudaSuccess) return false;
+        }
+        g.wmma_meta_cap_ints = cap;
+        g.wmma_meta_cur = 0;
+        return true;
+    }
+
+    // Phase 5 Wave32 WMMA MoE runner for both single-chunk staged() (T<=256) and Layer-First Macro Prefill (M_tok<=4096).
+    // Uses zero extra VRAM by carving temporary scratch out of g.d_fp8_deq (idle during MoE!).
+    bool run_wmma_moe_macro(
+        GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
+        const __nv_bfloat16* d_latent_in, float* d_latent_accum,
+        const int* h_ids, const float* h_wts,
+        int M_tok, int max_batch_pairs,
+        uint8_t* scratch_base, size_t scratch_bytes,
+        NcStats& stats, bool changed) {
+
+        const int I = cfg.expert_hidden_dim;
+        const size_t align256 = 256;
+        auto bump = [&](size_t& off, size_t bytes) -> uint8_t* {
+            off = (off + align256 - 1) & ~(align256 - 1);
+            if (off + bytes > scratch_bytes) return nullptr;
+            uint8_t* p = scratch_base + off;
+            off += bytes;
+            return p;
+        };
+
+        size_t soff = 0;
+        hip_wmma::DeviceWorkBuf db{};
+        db.d_inter = g.d_moe_inter;
+        db.d_partial = g.d_partial;
+        db.max_pairs = max_batch_pairs;
+        db.d_meta_ints = hip_wmma::DeviceWorkBuf::meta_ints_needed(max_batch_pairs, M_tok);
+
+        __nv_bfloat16* d_lat_rot = nullptr;
+        if (m.use_qtip_vram) {
+            d_lat_rot = reinterpret_cast<__nv_bfloat16*>(bump(soff, (size_t)M_tok * 768 * sizeof(__nv_bfloat16)));
+            if (!d_lat_rot) return false;
+        } else {
+            db.d_aq_i8   = reinterpret_cast<int8_t*>(bump(soff, (size_t)max_batch_pairs * (size_t)I));
+            db.d_asc_f32 = reinterpret_cast<float*>(bump(soff, (size_t)max_batch_pairs * (size_t)(I / 128) * sizeof(float)));
+            if (!db.d_aq_i8 || !db.d_asc_f32) return false;
+        }
+        db.d_meta = reinterpret_cast<int*>(bump(soff, db.d_meta_ints * sizeof(int)));
+        if (!db.d_meta) return false;
+        if (!ensure_wmma_meta_ring(g, db.d_meta_ints)) return false;
+
+        // Build per-expert pair lists [512] in deterministic (tok, k) order
+        if (wmma_exp_pairs.size() != 512) wmma_exp_pairs.resize(512);
+        for (int e = 0; e < 512; ++e) wmma_exp_pairs[(size_t)e].clear();
+
+        int counts[512] = {};
+        std::vector<int> cold;
+        cold.reserve(512);
+        for (int t = 0; t < M_tok; ++t) {
+            for (int k = 0; k < 10; ++k) {
+                const int idx = t * 10 + k;
+                const int e = h_ids[idx];
+                wmma_exp_pairs[(size_t)e].push_back({t, k, h_wts[idx]});
+                if (++counts[e] == 1 && m.expert_to_slot[(size_t)e] < 0) cold.push_back(e);
+                if (m.expert_to_slot[(size_t)e] < 0) --stats.vram_expert_hits;
+            }
+        }
+
+        std::vector<int> victims;
+        if (cache_warm && m.adaptive) {
+            victims = m.slot_to_expert;
+            m.adaptive->rank(cold, victims);
+        } else if (stage_warm) {
+            victims = m.slot_to_expert;
+            std::stable_sort(cold.begin(), cold.end(), [&](int a, int b) { return counts[a] > counts[b]; });
+            std::stable_sort(victims.begin(), victims.end(), [&](int a, int b) { return counts[a] < counts[b]; });
+        }
+
+        cudaMemsetAsync(d_latent_accum, 0, (size_t)M_tok * 768 * sizeof(float), g.stream);
+        if (m.use_qtip_vram) {
+            sm86::qtip::k_had128_su_bf16<<<M_tok * (768 / 128), 32, 0, g.stream>>>(
+                d_latent_in, m.d_qtip_su_w1, d_lat_rot, 768);
+        }
+
+        sm86::mx::Pool pool{m.d_expert_pool, eb.total(), eb.w1_packed,
+                            eb.w1_packed + eb.w1_scale, eb.w1_packed + eb.w1_scale + eb.w2_packed};
+        sm86::qtip::QtipPool qpool{
+            m.d_expert_pool, m.qtip_lay.total(),
+            m.qtip_lay.off_w1_sv(), m.qtip_lay.off_w2_trellis(), m.qtip_lay.off_w2_sv(),
+            nullptr, m.d_qtip_su_w1, m.d_qtip_su_w2, m.d_qtip_lut_bf16,
+            m.qtip_L_bits, m.qtip_codebook_id
+        };
+
+        auto run_expert_list = [&](const std::vector<std::pair<int, int>>& list, const uint8_t* data_ptr) -> bool {
+            pool.data = data_ptr;
+            qpool.data = data_ptr;
+            std::vector<std::pair<int, int>> sub;
+            sub.reserve(list.size());
+            int cur_p = 0;
+            auto flush_sub = [&]() -> bool {
+                if (sub.empty()) return true;
+                hip_wmma::build_batch_worklist(
+                    sub, wmma_exp_pairs, M_tok, wmma_wl,
+                    wmma_tok_stamp, wmma_tok_to_aidx, wmma_tok_k_pair, wmma_stamp_gen,
+                    m.use_qtip_vram && hip_wmma::wmma_nt8_enabled());
+                if (wmma_wl.np > 0) {
+                    const int ri = g.wmma_meta_cur;
+                    g.wmma_meta_cur = (ri + 1) % GpuCtx::WMMA_META_RING;
+                    cudaEventSynchronize(g.wmma_meta_ev[ri]);
+                    db.h_meta_pinned = g.h_wmma_meta_ring[ri];
+                    bool ok = m.use_qtip_vram
+                        ? hip_wmma::launch_qtip3_batch_wmma(qpool, d_lat_rot, d_latent_accum, wmma_wl, db, I, cfg.clamp_scale, g.stream)
+                        : hip_wmma::launch_mxfp4_batch_wmma(pool, d_latent_in, d_latent_accum, wmma_wl, db, I, cfg.clamp_scale, g.stream);
+                    if (!ok) return false;
+                    cudaEventRecord(g.wmma_meta_ev[ri], g.stream);
+                }
+                sub.clear();
+                cur_p = 0;
+                return true;
+            };
+            for (const auto& es : list) {
+                const int c = counts[es.first];
+                if (c <= 0) continue;
+                if (c > max_batch_pairs) {
+                    // Edge case: a single expert gets > max_batch_pairs tokens -> slice its pair vector temporarily
+                    if (!flush_sub()) return false;
+                    auto full_vec = std::move(wmma_exp_pairs[(size_t)es.first]);
+                    for (size_t off = 0; off < full_vec.size(); off += (size_t)max_batch_pairs) {
+                        size_t take = std::min<size_t>((size_t)max_batch_pairs, full_vec.size() - off);
+                        wmma_exp_pairs[(size_t)es.first].assign(full_vec.begin() + off, full_vec.begin() + off + take);
+                        sub.push_back(es);
+                        if (!flush_sub()) { wmma_exp_pairs[(size_t)es.first] = std::move(full_vec); return false; }
+                    }
+                    wmma_exp_pairs[(size_t)es.first] = std::move(full_vec);
+                    continue;
+                }
+                if (cur_p + c > max_batch_pairs) {
+                    if (!flush_sub()) return false;
+                }
+                sub.push_back(es);
+                cur_p += c;
+            }
+            return flush_sub();
+        };
+
+        const size_t ebytes = m.vram_expert_bytes(eb);
+        const int batch = g.slab_size;
+        const int n_cold = int(cold.size());
+        static const bool s_slab_prefetch = []() {
+            const char* env = std::getenv("STRATA_HIP_SLAB_PREFETCH");
+            return !(env && env[0] == '0');
+        }();
+        auto enqueue_cold_batch = [&](int start_i, int b) {
+            const int n = std::min(batch, n_cold - start_i);
+            cudaStreamWaitEvent(g.copy_stream, g.used[b], 0);
+            for (int j = 0; j < n; ++j) {
+                const int e = cold[(size_t)(start_i + j)];
+                cudaMemcpyAsync(g.slab[b] + (size_t)j * ebytes, m.vram_promo_src(e), ebytes,
+                                cudaMemcpyHostToDevice, g.copy_stream);
+            }
+            cudaEventRecord(g.ready[b], g.copy_stream);
+#if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
+            (void)cudaStreamQuery(g.copy_stream);
+#endif
+        };
+
+        // Prefetch cold batch 0 onto copy_stream BEFORE hot_list compute starts!
+        if (s_slab_prefetch && n_cold > 0) {
+            enqueue_cold_batch(0, 0);
+        }
+
+        // 1. Resident hot VRAM experts
+        if (m.vram_slots > 0) {
+            std::vector<std::pair<int, int>> hot_list;
+            hot_list.reserve((size_t)m.vram_slots);
+            for (int e = 0; e < 512; ++e) {
+                if (counts[e] > 0 && m.expert_to_slot[(size_t)e] >= 0) {
+                    hot_list.push_back({e, m.expert_to_slot[(size_t)e]});
+                }
+            }
+            if (!hot_list.empty()) {
+                if (!run_expert_list(hot_list, m.d_expert_pool)) return false;
+            }
+        }
+
+        // 2. Cold experts streamed through double-buffered g.slab[0..1]
+        std::vector<std::pair<int, int>> slab_list;
+        slab_list.reserve((size_t)batch);
+        for (int i = 0; i < n_cold; i += batch) {
+            const int b = (i / batch) % 2;
+            const int n = std::min(batch, n_cold - i);
+            if (!s_slab_prefetch) {
+                enqueue_cold_batch(i, b);
+            } else if (i + batch < n_cold) {
+                // Overlap batch i+1 H2D copy with batch i GPU WMMA compute!
+                enqueue_cold_batch(i + batch, 1 - b);
+            }
+            slab_list.clear();
+            for (int j = 0; j < n; ++j) {
+                slab_list.push_back({cold[(size_t)(i + j)], j});
+            }
+            cudaStreamWaitEvent(g.stream, g.ready[b], 0);
+            if (!run_expert_list(slab_list, g.slab[b])) return false;
+
+            for (int j = 0; j < n && i + j < (cache_warm ? cache_warm : stage_warm) && i + j < int(victims.size()); ++j) {
+                int old = victims[(size_t)(i + j)], e = cold[(size_t)(i + j)];
+                if (cache_warm ? m.adaptive->warm_score(e) <= m.adaptive->warm_score(old) + 1
+                               : counts[e] <= counts[old]) break;
+                int slot = m.expert_to_slot[(size_t)old];
+                live::warm(m.gpu_slot_ptr(slot, eb), g.slab[b] + (size_t)j * ebytes, ebytes, g.stream,
+                           old, e, m.expert_to_slot, m.slot_to_expert);
+                changed = true;
+                stats.lru_promotions++;
+                stats.cache_d2d++;
+            }
+            cudaEventRecord(g.used[b], g.stream);
+#if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
+            (void)cudaStreamQuery(g.stream);
+#endif
+        }
+        if (changed) publish(g, m);
+        return true;
+    }
+
     void staged(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg, int T, NcStats& stats,
                 bool changed){
+#if defined(__HIP_PLATFORM_AMD__)
+        if (hip_wmma::wmma_enabled() && T >= 9 && g.d_fp8_deq != nullptr && g.fp8_deq_bytes > 0) {
+            if (run_wmma_moe_macro(g, m, cfg, g.d_latent_in, g.d_latent_accum,
+                                   g.h_topk_ids, g.h_topk_wts, T, T * 10,
+                                   reinterpret_cast<uint8_t*>(g.d_fp8_deq), g.fp8_deq_bytes,
+                                   stats, changed)) {
+                return;
+            }
+        }
+#endif
         using namespace sm86::mx;
         int counts[512]={};
         std::vector<int> cold;

@@ -140,7 +140,7 @@ endif()
 
 # Per-TU SIMD flags (baseline ISA on nc_cpu_mxfp4.cpp for zero-SIGILL startup; AVX2+FMA isolated in nc_cpu_mxfp4_avx2.cpp)
 if(_nc_is_x86)
-  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1)
+  target_compile_definitions(nemochonk_core PUBLIC NC_HAVE_AVX2_TU=1)
   if(MSVC)
     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(nc_cpu_qtip_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")

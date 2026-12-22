@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -338,16 +339,23 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     dot_cpu_q8_4rows(grp.w1_packed+r*w1_pstride,w1_pstride,grp.w1_scale+r*w1_sstride,w1_sstride,x,cnt,H/32,y4);
                     for(int k=0;k<4;k++)
                         for(int j=0;j<cnt;j++)
-                            inter_buf_[size_t(ioff+j)*I+r+k]=clamped_relu2_scalar(y4[k*cnt+j],cur_clamp_);
+                            inter_buf_[size_t(ioff+j)*I+r+k]=y4[k*cnt+j];
                 }
                 for(;r<r1;r++){
                     float y[8];
                     dot_cpu_q8(grp.w1_packed+r*w1_pstride,grp.w1_scale+r*w1_sstride,x,cnt,H/32,y);
-                    for(int j=0;j<cnt;j++)inter_buf_[size_t(ioff+j)*I+r]=clamped_relu2_scalar(y[j],cur_clamp_);
+                    for(int j=0;j<cnt;j++)inter_buf_[size_t(ioff+j)*I+r]=y[j];
                 }
+                static const bool sparse_w2_p0 = [](){
+                    const char* e = std::getenv("STRATA_CPU_SPARSE_W2");
+                    return (e && e[0] == '1');
+                }();
                 for(int j=0;j<cnt;j++){
                     size_t k=size_t(ioff+j)*I+r0;
-                    pack_cpu_q8(inter_buf_.data()+k,q8_inter_.data()+k/32,r1-r0);
+                    nc_clamped_relu2_avx2_impl(inter_buf_.data()+k, r1-r0, cur_clamp_);
+                    if (!sparse_w2_p0 || (I & 31) != 0 || I > 8192) {
+                        pack_cpu_q8(inter_buf_.data()+k,q8_inter_.data()+k/32,r1-r0);
+                    }
                 }
                 continue;
             }
@@ -468,6 +476,38 @@ void CpuMxfp4Pool::run_single_range(int tid) {
 
 #if defined(NC_HAVE_AVX2_TU)
             if(use_q8_){
+                static const bool sparse_w2 = [](){
+                    const char* e = std::getenv("STRATA_CPU_SPARSE_W2");
+                    return (e && e[0] == '1');
+                }();
+                if (sparse_w2 && (I & 31) == 0 && I <= 8192) {
+                    const int nrows = r1 - r0;
+                    if (cnt == 1) {
+                        float y_tile[TILE];
+                        const float* x0 = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                        nc_mxfp4_rows_sparse_avx2_impl(
+                            grp.w2_packed + (size_t)r0 * w2_pstride, w2_pstride,
+                            grp.w2_scale  + (size_t)r0 * w2_sstride, w2_sstride,
+                            nrows, I, x0, y_tile);
+                        const float wt = grp.weight[0];
+                        float* dst = partial_.data() + (size_t)ioff * H + r0;
+                        for (int k = 0; k < nrows; ++k) dst[k] = y_tile[k] * wt;
+                    } else {
+                        const float* x_ptrs[8];
+                        for (int j = 0; j < cnt; ++j) x_ptrs[j] = inter_buf_.data() + static_cast<size_t>(ioff + j) * I;
+                        float y_tile[TILE * 8];
+                        nc_mxfp4_rows_sparse_multi_avx2_impl(
+                            grp.w2_packed + (size_t)r0 * w2_pstride, w2_pstride,
+                            grp.w2_scale  + (size_t)r0 * w2_sstride, w2_sstride,
+                            nrows, I, x_ptrs, cnt, y_tile);
+                        for (int k = 0; k < nrows; ++k) {
+                            for (int j = 0; j < cnt; ++j) {
+                                partial_[(size_t)(ioff + j) * H + r0 + k] = y_tile[k * cnt + j] * grp.weight[j];
+                            }
+                        }
+                    }
+                    continue;
+                }
                 const CpuQ8* x[8];
                 for(int j=0;j<cnt;j++)x[j]=q8_inter_.data()+size_t(ioff+j)*(I/32);
                 int r=r0;
@@ -516,6 +556,37 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                 continue;
             }
             if (grp.fmt == ExpertFmt::MXFP4) {
+                const int nrows = r1 - r0;
+#if defined(NC_HAVE_AVX2_TU)
+                if (use_avx2_ && (I & 31) == 0 && I <= 8192) {
+                    if (cnt == 1) {
+                        float y_tile[TILE];
+                        const float* x = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                        nc_mxfp4_rows_sparse_avx2_impl(
+                            grp.w2_packed + static_cast<size_t>(r0) * w2_pstride, w2_pstride,
+                            grp.w2_scale  + static_cast<size_t>(r0) * w2_sstride, w2_sstride,
+                            nrows, I, x, y_tile);
+                        float* dst = stable_ ? partial_.data() + size_t(ioff) * H : my_out + size_t(grp.token_idx[0]) * H;
+                        const float wt = grp.weight[0];
+                        for (int k = 0; k < nrows; ++k) dst[r0 + k] += y_tile[k] * wt;
+                    } else {
+                        const float* x_ptrs[8];
+                        for (int m = 0; m < cnt; ++m) x_ptrs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
+                        float y_tile[TILE * 8];
+                        nc_mxfp4_rows_sparse_multi_avx2_impl(
+                            grp.w2_packed + static_cast<size_t>(r0) * w2_pstride, w2_pstride,
+                            grp.w2_scale  + static_cast<size_t>(r0) * w2_sstride, w2_sstride,
+                            nrows, I, x_ptrs, cnt, y_tile);
+                        for (int k = 0; k < nrows; ++k) {
+                            for (int m = 0; m < cnt; ++m) {
+                                (stable_ ? partial_[size_t(ioff + m) * H + r0 + k] : my_out[size_t(grp.token_idx[m]) * H + r0 + k])
+                                    += y_tile[k * cnt + m] * grp.weight[m];
+                            }
+                        }
+                    }
+                    continue;
+                }
+#endif
                 if (cnt == 1) {
                     const float* x = inter_buf_.data() + static_cast<size_t>(ioff) * I;
                     float* dst = stable_ ? partial_.data()+size_t(ioff)*H : my_out + size_t(grp.token_idx[0])*H;
