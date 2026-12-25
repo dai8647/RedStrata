@@ -1,9 +1,9 @@
 {
-    "_comment":  "Qwen4-35B-A3B-Unbound v1.4 Q4_K_M-Paired production config (Strata q4_lite + RX 7800 XT + Photon + Q5_0 PLE split GGUF).",
-    "exe":  "C:/Users/dai86/Strata/build-hip-fork-gfx1101/strata.exe",
+    "_comment":  "Qwen4-35B-A3B-Unbound v1.4 Q4_K_M-Paired production config (Strata q4_lite 0.1.93 + RX 7800 XT + Q5_0 PLE split GGUF).",
+    "exe":  "C:/Users/dai86/Strata/build-hip-fork-gfx1101/strata-q4-0194.exe",
     "cwd":  "C:/Users/dai86/Strata",
-    "server_cwd":  "C:/Users/dai86/Strata-v0229-main",
-    "pythonpath":  "C:/Users/dai86/Strata-v0229-main/terminal",
+    "server_cwd":  "C:/Users/dai86/Strata-v0240-serve",
+    "pythonpath":  "C:/Users/dai86/Strata-v0240-serve/terminal",
     "server_module":  "serve.server",
     "arch":  "qwen4exp_q4_lite",
     "backend":  "hip",
@@ -29,25 +29,14 @@
                      "C:/Users/dai86/Strata/build-hip-v0228-0176/rocm/bin"
                  ],
     "env":  {
-                "STRATA_GDN_CHUNKED":  "1",
                 "STRATA_HIP_WMMA":  "1",
                 "STRATA_EXCHANGE_ROTATE":  "1",
                 "STRATA_MTP_HIP_PRIO":  "1",
-                "STRATA_FLASH_ATTN":  "1",
-                "STRATA_FAST_RMSNORM":  "1",
-                "STRATA_FUSE_ALL":  "1",
                 "STRATA_RDNA23":  "1",
-                "STRATA_RDNA23_EXACT":  "1",
-                "STRATA_ADAPT_FETCH":  "2",
-                "STRATA_PCIE_MIN1":  "1",
-                "STRATA_SPEC_COST":  "1",
-                "STRATA_APEX_SPLIT":  "1",
                 "STRATA_LOOKAHEAD":  "1",
-                "STRATA_HIPBLASLT_TUNING":  "C:/Users/dai86/Strata/build-hip-fork-gfx1101/tuning/gfx1101-hipblaslt-100500.txt",
-                "STRATA_Q8_PACKED":  "0",
-                "STRATA_RDNA3_MMVQ_DPP":  "1",
-                "STRATA_PREFILL_PIPE":  "1",
-                "STRATA_HIP_MMVQ_IL":  "1"
+                "STRATA_ATTN_LANECELL":  "0",
+                "STRATA_ATTN_PRE75":  "1",
+                "STRATA_HIPBLASLT_TUNING":  "C:/Users/dai86/Strata/build-hip-fork-gfx1101/tuning/gfx1101-hipblaslt-100500.txt"
             },
     "args":  [
                  "--pack",
@@ -101,8 +90,7 @@
                  "--expert-profile-save",
                  "C:/Users/dai86/Strata/packs/qwen4_35b_unbound_q4k/expert-profile-qwen4-35b-unbound.bin",
                  "--mtp-draft-vocab",
-                 "C:/Users/dai86/Strata/packs/qwen4_35b_unbound_q4k/draft_vocab_ja_48k.bin",
-                 "--qsa-photon"
+                 "C:/Users/dai86/Strata/packs/qwen4_35b_unbound_q4k/draft_vocab_ja_48k.bin"
              ],
     "match_gguf":  "C:/Users/dai86/.lmstudio/models/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/Qwen4-35B-A3B-Unbound-Q4_K_M-Paired-00001-of-00002.gguf"
 }

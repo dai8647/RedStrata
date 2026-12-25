@@ -160,6 +160,17 @@ __device__ __forceinline__ B act(float a, float clamp) {
     float x = float(B(clamp * tanhf(a * (1.f / clamp))));
     return B(x > 0 ? x * x : 0);
 }
+__device__ __forceinline__ bool bf16_u4_nonzero(uint4 v) {
+    return ((v.x | v.y | v.z | v.w) & 0x7FFF7FFFu) != 0u;
+}
+__device__ __forceinline__ bool nc_warp_any(bool p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __any(p) != 0;
+#else
+    return __any_sync(0xffffffffu, p) != 0;
+#endif
+}
+
 template <bool Down, bool Int8, int M, bool Grouped = false>
 __device__ __forceinline__ void vector(const B *x, Pool pool, const Tile &t, const float *wt, Work z, int I,
                                        float clamp, int row, int lane, const Q8 *q, const float *scales,
@@ -179,6 +190,54 @@ __device__ __forceinline__ void vector(const B *x, Pool pool, const Tile &t, con
     for (int j = 0; j < M; j++)
         slots[j] = M == 1 ? int(blockIdx.y) : j < count ? t.slot[first + j] : 0;
     for (int i = lane; i < K / 32; i += step) {
+        if constexpr (Down && !Int8 && !Grouped) {
+            uint4 a_buf[M][4];
+            unsigned qm[M];
+            bool any_nz = false;
+#pragma unroll
+            for (int j = 0; j < M; j++) {
+                qm[j] = 0u;
+                if (j >= count) continue;
+                int at = slots[j] * (K / 32) + i;
+                const uint4 *a = reinterpret_cast<const uint4 *>(x) + at * 4;
+                a_buf[j][0] = a[0]; a_buf[j][1] = a[1]; a_buf[j][2] = a[2]; a_buf[j][3] = a[3];
+                unsigned m = (bf16_u4_nonzero(a_buf[j][0]) ? 1u : 0u) |
+                             (bf16_u4_nonzero(a_buf[j][1]) ? 2u : 0u) |
+                             (bf16_u4_nonzero(a_buf[j][2]) ? 4u : 0u) |
+                             (bf16_u4_nonzero(a_buf[j][3]) ? 8u : 0u);
+                qm[j] = m;
+                if (m != 0u) any_nz = true;
+            }
+            if (!nc_warp_any(any_nz)) continue;
+            if (!any_nz) continue;
+            uint4 b = W[i];
+            float s = .5f * __uint_as_float(unsigned(sc[i]) << 23);
+#pragma unroll
+            for (int j = 0; j < M; j++) {
+                if (j >= count || qm[j] == 0u) continue;
+                float d = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+                if (s_lut) {
+                    if (qm[j] & 1u) d += dot_lut_bf16(b.x, a_buf[j][0], s_lut);
+                    if (qm[j] & 2u) d += dot_lut_bf16(b.y, a_buf[j][1], s_lut);
+                    if (qm[j] & 4u) d += dot_lut_bf16(b.z, a_buf[j][2], s_lut);
+                    if (qm[j] & 8u) d += dot_lut_bf16(b.w, a_buf[j][3], s_lut);
+                } else {
+                    if (qm[j] & 1u) d += dot(b.x, a_buf[j][0]);
+                    if (qm[j] & 2u) d += dot(b.y, a_buf[j][1]);
+                    if (qm[j] & 4u) d += dot(b.z, a_buf[j][2]);
+                    if (qm[j] & 8u) d += dot(b.w, a_buf[j][3]);
+                }
+#else
+                if (qm[j] & 1u) d += dot(b.x, a_buf[j][0]);
+                if (qm[j] & 2u) d += dot(b.y, a_buf[j][1]);
+                if (qm[j] & 4u) d += dot(b.z, a_buf[j][2]);
+                if (qm[j] & 8u) d += dot(b.w, a_buf[j][3]);
+#endif
+                sum[j] += d * s;
+            }
+            continue;
+        }
         uint4 b = W[i];
         float s = .5f * __uint_as_float(unsigned(sc[i]) << 23);
         int vals[8];
@@ -516,16 +575,41 @@ static __global__ void gemv_split1(const B* x, Pool pool, const float* wt, Work 
     const uint4* a_base = reinterpret_cast<const uint4*>(x) + (Down ? int(blockIdx.y) * (K / 32) : 0) * 4;
     float sum = 0.0f;
     for (int i = lane; i < K / 32; i += lanes) {
-        uint4 b = W[i];
-        float s = .5f * __uint_as_float(unsigned(sc[i]) << 23);
         const uint4* a = a_base + i * 4;
+        if constexpr (Down) {
+            uint4 a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+            unsigned qm = (bf16_u4_nonzero(a0) ? 1u : 0u) |
+                          (bf16_u4_nonzero(a1) ? 2u : 0u) |
+                          (bf16_u4_nonzero(a2) ? 4u : 0u) |
+                          (bf16_u4_nonzero(a3) ? 8u : 0u);
+            if (!nc_warp_any(qm != 0u)) continue;
+            if (qm == 0u) continue;
+            uint4 b = W[i];
+            float s = .5f * __uint_as_float(unsigned(sc[i]) << 23);
+            float d = 0.0f;
 #if defined(__HIP_PLATFORM_AMD__)
-        float d = dot_lut_bf16(b.x, a[0], s_lut) + dot_lut_bf16(b.y, a[1], s_lut) +
-                  dot_lut_bf16(b.z, a[2], s_lut) + dot_lut_bf16(b.w, a[3], s_lut);
+            if (qm & 1u) d += dot_lut_bf16(b.x, a0, s_lut);
+            if (qm & 2u) d += dot_lut_bf16(b.y, a1, s_lut);
+            if (qm & 4u) d += dot_lut_bf16(b.z, a2, s_lut);
+            if (qm & 8u) d += dot_lut_bf16(b.w, a3, s_lut);
 #else
-        float d = dot(b.x, a[0]) + dot(b.y, a[1]) + dot(b.z, a[2]) + dot(b.w, a[3]);
+            if (qm & 1u) d += dot(b.x, a0);
+            if (qm & 2u) d += dot(b.y, a1);
+            if (qm & 4u) d += dot(b.z, a2);
+            if (qm & 8u) d += dot(b.w, a3);
 #endif
-        sum += d * s;
+            sum += d * s;
+        } else {
+            uint4 b = W[i];
+            float s = .5f * __uint_as_float(unsigned(sc[i]) << 23);
+#if defined(__HIP_PLATFORM_AMD__)
+            float d = dot_lut_bf16(b.x, a[0], s_lut) + dot_lut_bf16(b.y, a[1], s_lut) +
+                      dot_lut_bf16(b.z, a[2], s_lut) + dot_lut_bf16(b.w, a[3], s_lut);
+#else
+            float d = dot(b.x, a[0]) + dot(b.y, a[1]) + dot(b.z, a[2]) + dot(b.w, a[3]);
+#endif
+            sum += d * s;
+        }
     }
     for (int r = lanes / 2; r; r /= 2)
         sum += __shfl_xor_sync(~0u, sum, r);
