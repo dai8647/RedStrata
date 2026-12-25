@@ -93,6 +93,7 @@ struct NcEngineOpts {
     bool quest_pages = false;           // Phase 3 Quest non-eviction page-pruned DSA indexer (64-tok pages, active >8K ctx)
     std::string expert_quant = "mxfp4"; // Phase 4 MoE expert format: mxfp4 (default), qtip3_vram_mxfp4_ram (Hybrid), qtip3
     std::string qtip_sidecar;           // Path to .ncqtip ("NCQTIP01") sidecar file
+    std::string trunk_override;         // Optional compact GGUF path overriding matching trunk tensors (e.g., CHiPS abliteration)
     int prefix_cache_slots = 6;         // --serve Host-RAM hybrid prefix cache slots (0 disables)
     int prefix_cache_max_mb = 2048;     // --serve Host-RAM hybrid prefix cache byte budget (MiB)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks

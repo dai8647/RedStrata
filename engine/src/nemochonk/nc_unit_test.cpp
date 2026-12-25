@@ -2,6 +2,7 @@
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
 #include "nc_prefix_cache.hpp"
+#include "nc_gguf_prior.hpp"
 #include "nc_live_cache.hpp"
 #include <atomic>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <cuda_fp8.h>
 #include "nc_frspec.hpp"
 #include "nc_qtip_loader.hpp"
+namespace strata::nemochonk { bool nc_test_hip_qtip_v2_parity(double& out_cos_hot, double& out_cos_wmma, double& out_max_abs); }
 #include "nc_specter.hpp"
 #include "nc_speculative.hpp"
 #include "nc_tekken.hpp"
@@ -1419,6 +1421,96 @@ static bool test_qtip3_cpu_avx2_and_sidecar() {
     return ok;
 }
 
+static bool test_qtip_v2_cpu_and_sidecar() {
+    const int R = 64, K = 768, L = 14;
+    const int words_per_row = (K / 256) * 16;
+    std::vector<uint32_t> W((size_t)R * words_per_row);
+    std::vector<uint16_t> sv(R, 0x3C00); // 1.0
+    std::vector<float> lut16(16), lut256(256);
+    for (int i = 0; i < 16;  ++i) lut16[i]  = ((float)i / 7.5f   - 1.0f) * 1.4f;
+    for (int i = 0; i < 256; ++i) lut256[i] = ((float)i / 127.5f - 1.0f) * 1.4f;
+    uint32_t rng = 0x55AA3311u;
+    auto nxt = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+    for (auto& w : W) w = nxt();
+
+    std::vector<float> xs(6 * K);
+    for (auto& v : xs) v = ((float)(nxt() & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+    const float* x_ptrs[6];
+    for (int m = 0; m < 6; ++m) x_ptrs[m] = xs.data() + (size_t)m * K;
+
+    double max_err_q4 = 0.0, max_err_q8 = 0.0;
+    for (int cnt : {1, 2, 3, 4, 6}) {
+        std::vector<float> out_q4((size_t)R * cnt), out_q8((size_t)R * cnt);
+        nc_qtip_k2_hybq4_avx2_4r(W.data(), sv.data(), x_ptrs, cnt, out_q4.data(), R, K, L, lut16.data());
+        nc_qtip_k2_hybq8_avx2_4r(W.data(), sv.data(), x_ptrs, cnt, out_q8.data(), R, K, L, lut256.data());
+        for (int m = 0; m < cnt; ++m) {
+            std::vector<float> ref4(R), ref8(R);
+            nc_qtip_gemv_scalar_ref(W.data(), sv.data(), x_ptrs[m], ref4.data(), R, K, L, 5, lut16.data(), 2);
+            nc_qtip_gemv_scalar_ref(W.data(), sv.data(), x_ptrs[m], ref8.data(), R, K, L, 3, lut256.data(), 2);
+            for (int r = 0; r < R; ++r) {
+                max_err_q4 = std::max(max_err_q4, std::abs((double)ref4[r] - (double)out_q4[(size_t)r * cnt + m]));
+                max_err_q8 = std::max(max_err_q8, std::abs((double)ref8[r] - (double)out_q8[(size_t)r * cnt + m]));
+            }
+        }
+    }
+    bool ok_q4 = (max_err_q4 < 1e-4);
+    bool ok_q8 = (max_err_q8 < 1e-4);
+
+    // Sidecar NCQTIP02 roundtrip (2 experts: e0=K3 HYB_Q8, e1=K2 HYB_Q4)
+    std::string tmp_path = "nc_unit_test_v2_tmp.ncqtip";
+    const auto lay0 = QtipExpertLayout::make(256, 256, 3, 3);
+    const auto lay1 = QtipExpertLayout::make(256, 256, 2, 2);
+    QtipV2Header h2{};
+    std::memcpy(h2.magic, "NCQTIP02", 8);
+    h2.version = 2; h2.n_moe_layers = 2; h2.n_experts = 2;
+    h2.latent_dim = 256; h2.inter_dim = 256; h2.seq_len = 256; h2.had_block_size = 128;
+    h2.trellis_L = 14; h2.rht_flags = 0x15; h2.default_cb_vram = 3; h2.default_cb_ram = 5;
+    h2.layer_mask = (1u << 1);
+    h2.lut_table_offset = 256;
+    h2.su_table_offset  = 2048;
+    h2.exp_meta_offset  = 2112;
+    h2.data_offset      = 4096;
+    uint64_t su_offs[2] = {0, 4096};
+    QtipV2ExpertMeta metas[4]{};
+    metas[2] = QtipV2ExpertMeta{QTIP_SU_PADDED_BYTES, (uint32_t)lay0.total(), 3, 3, 3, QTIP_EXP_FLAG_VRAM_PREFERRED};
+    metas[3] = QtipV2ExpertMeta{QTIP_SU_PADDED_BYTES + lay0.total(), (uint32_t)lay1.total(), 2, 2, 5, 0};
+    std::vector<uint8_t> su_buf(QTIP_SU_PADDED_BYTES, 0);
+    std::vector<uint8_t> pay0(lay0.total(), 0xA5), pay1(lay1.total(), 0x5A);
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary);
+        std::vector<uint8_t> page(4096, 0);
+        std::memcpy(page.data(), &h2, sizeof(h2));
+        std::memcpy(page.data() + 256, lut256.data(), 256 * 4);
+        std::memcpy(page.data() + 256 + 1024, lut16.data(), 16 * 4);
+        std::memcpy(page.data() + 2048, su_offs, sizeof(su_offs));
+        std::memcpy(page.data() + 2112, metas, sizeof(metas));
+        ofs.write(reinterpret_cast<const char*>(page.data()), 4096);
+        ofs.write(reinterpret_cast<const char*>(su_buf.data()), (std::streamsize)su_buf.size());
+        ofs.write(reinterpret_cast<const char*>(pay0.data()), (std::streamsize)pay0.size());
+        ofs.write(reinterpret_cast<const char*>(pay1.data()), (std::streamsize)pay1.size());
+    }
+    NcQtipSidecar sc;
+    std::string serr;
+    bool ok_sc = sc.open(tmp_path, serr) && sc.format_version == 2 && !sc.has_layer(0) && sc.has_layer(1);
+    if (ok_sc) {
+        std::vector<float> su1, su2;
+        std::vector<size_t> offs;
+        std::vector<QtipV2ExpertMeta> rm;
+        std::vector<uint8_t> dst(sc.layer_payload_bytes(1), 0);
+        ok_sc &= sc.read_layer_any(1, su1, su2, dst.data(), dst.size(), offs, rm, serr);
+        ok_sc &= (offs.size() == 2 && offs[0] == 0 && offs[1] == lay0.total());
+        ok_sc &= (rm[0].k_w1 == 3 && rm[0].codebook_id == 3 && rm[1].k_w1 == 2 && rm[1].codebook_id == 5);
+        ok_sc &= (dst[0] == 0xA5 && dst[offs[1]] == 0x5A);
+        ok_sc &= (std::abs(sc.lut_q4[15] - lut16[15]) < 1e-6f);
+    }
+    std::remove(tmp_path.c_str());
+
+    bool ok = ok_q4 && ok_q8 && ok_sc;
+    std::printf("[%s] QTIP v2 K=2 CPU AVX2 (vpermps Q4 err=%.2e, Q8 err=%.2e) + NCQTIP02 roundtrip=%d\n",
+                ok ? "PASS" : "FAIL", max_err_q4, max_err_q8, int(ok_sc));
+    return ok;
+}
+
 static bool test_prefix_cache_lru_and_pin() {
     auto mk = [](std::vector<int> toks) {
         NcStateCheckpoint cp;
@@ -1537,6 +1629,15 @@ static bool test_phase5_cpu_sparse_avx2_and_gpu_wmma() {
                     ok_qt ? "PASS" : "FAIL", cos_v, mabs);
     }
 
+    // 3b. GPU QTIP v2 Mixed (K=3 HYB_Q8 + K=2 HYB_Q4 + K=2.5) Wave32 + WMMA parity
+    {
+        double cos_h = 0, cos_w = 0, mabs = 0;
+        bool ok_v2 = strata::nemochonk::nc_test_hip_qtip_v2_parity(cos_h, cos_w, mabs);
+        ok &= ok_v2;
+        std::printf("[%s] QTIP v2 Mixed (K2/K3/Q4/Q8) HIP Wave32 + WMMA: cos_hot=%.6f cos_wmma=%.6f max_abs=%.4e\n",
+                    ok_v2 ? "PASS" : "FAIL", cos_h, cos_w, mabs);
+    }
+
     // 4. GPU Fused Wave32 GDP T=4 parity + bit-exact conv history
     {
         double mabs = 0; bool conv_exact = false;
@@ -1566,6 +1667,26 @@ static bool test_phase5_cpu_sparse_avx2_and_gpu_wmma() {
     return ok;
 }
 
+static bool test_gguf_prior_table() {
+    double tot_all = 0.0, tot_top124 = 0.0, tot_first124 = 0.0;
+    for (int l = 0; l < kNemoChonkPriorLayers; ++l) {
+        std::vector<uint16_t> w(kNemoChonkPriorExperts);
+        for (int e = 0; e < kNemoChonkPriorExperts; ++e) {
+            w[(size_t)e] = nemochonk_gguf_prior_u16(l, e);
+            tot_all += (double)w[(size_t)e];
+            if (e < 124) tot_first124 += (double)w[(size_t)e];
+        }
+        std::sort(w.begin(), w.end(), std::greater<uint16_t>());
+        for (int s = 0; s < 124; ++s) tot_top124 += (double)w[(size_t)s];
+    }
+    const double naive_pct = 100.0 * tot_first124 / tot_all;
+    const double prior_pct = 100.0 * tot_top124 / tot_all;
+    const bool ok = (tot_all > 0.0) && (prior_pct > 60.0) && (prior_pct > naive_pct * 2.0);
+    std::printf("[%s] GGUF 28x512 routing prior (124/512 slots): naive=%.2f%% -> prior=%.2f%%\n",
+                ok ? "PASS" : "FAIL", naive_pct, prior_pct);
+    return ok;
+}
+
 int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if(argc==4 && !std::strcmp(argv[1],"--split-live"))
@@ -1574,6 +1695,7 @@ int main(int argc,char** argv) {
         return test_split_refill(argv[2],argv[3]) ? 0 : 1;
     bool ok = true;
     ok &= test_phase5_cpu_sparse_avx2_and_gpu_wmma();
+    ok &= test_gguf_prior_table();
     ok &= test_live_cache();
     ok &= test_fp8_e4m3fn_roundtrip();
     ok &= test_mapped_cpu_add_sync();
@@ -1581,6 +1703,7 @@ int main(int argc,char** argv) {
     ok &= test_specter_cost_model();
     ok &= test_frspec_ja_protected_vocab();
     ok &= test_qtip3_cpu_avx2_and_sidecar();
+    ok &= test_qtip_v2_cpu_and_sidecar();
     ok &= test_prefix_cache_lru_and_pin();
     ok &= test_cvec_project();
     ok &= test_mxfp4_cpu_gpu_parity();

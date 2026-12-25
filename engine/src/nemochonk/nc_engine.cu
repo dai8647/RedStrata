@@ -26,6 +26,7 @@
 #include "nc_gdp_wy_sm86.cuh"
 #include <cuda_fp8.h>
 #include "nc_gguf.hpp"
+#include "nc_gguf_prior.hpp"
 #include "nc_suffix_draft.hpp"
 #include "nc_specter.hpp"
 #include "nc_frspec.hpp"
@@ -906,8 +907,23 @@ struct NcEngine::Impl {
             if(it!=profile.end()){
                 const auto& freq=it->second;
                 std::stable_sort(mxfp4_ids.begin(),mxfp4_ids.end(),[&](int a,int b){return freq[a]>freq[b];});
+            } else if (m.moe_ordinal >= 0 && m.moe_ordinal < kNemoChonkPriorLayers &&
+                       E == kNemoChonkPriorExperts) {
+                const int lay = m.moe_ordinal;
+                std::stable_sort(mxfp4_ids.begin(), mxfp4_ids.end(),
+                                 [lay](int a, int b) {
+                                     return nemochonk_gguf_prior_u16(lay, a) > nemochonk_gguf_prior_u16(lay, b);
+                                 });
             }
         }
+        if (m.use_qtip_v2 && m.qtip_tier1_count > 0 && m.qtip_tier1_count < E) {
+            const int ord = m.moe_ordinal;
+            std::stable_partition(mxfp4_ids.begin(), mxfp4_ids.end(), [&](int e) {
+                return (qtip_sidecar.expert_meta(ord, e).flags & QTIP_EXP_FLAG_VRAM_PREFERRED) != 0;
+            });
+        }
+        m.qtip_vram_k3_slots = (m.use_qtip_v2 && m.qtip_tier1_count > 0 && m.qtip_tier1_count < m.vram_slots)
+            ? m.qtip_tier1_count : 0;
         if(m.borrowed){
             int n=int(m.refill.size());
             std::copy_n(mxfp4_ids.begin()+m.vram_slots,n,m.refill.begin());
@@ -915,6 +931,7 @@ struct NcEngine::Impl {
         m.slot_to_expert.assign((size_t)m.vram_slots, -1);
         if ((cache_warm || cache_budget) && m.vram_slots>0 && m.vram_slots<E) {
             m.adaptive=std::make_unique<live::Policy>();
+            m.adaptive->pinned_slots = m.qtip_vram_k3_slots;
             if (cache_budget) {
                 m.adaptive->spare=m.vram_slots;
                 m.slot_to_expert.push_back(-1);
@@ -933,10 +950,12 @@ struct NcEngine::Impl {
         m.pinned_mxfp4_no_host = skip_host_for_vram;
 
         std::vector<bool> in_vram((size_t)E, false);
+        std::vector<bool> in_vram_pinned((size_t)E, false);
         std::vector<bool> in_peer((size_t)E, false);
         for (int s = 0; s < m.vram_slots; ++s) {
             int e = mxfp4_ids[(size_t)s];
             in_vram[(size_t)e] = true;
+            if (s < m.qtip_vram_k3_slots) in_vram_pinned[(size_t)e] = true;
             m.expert_to_slot[(size_t)e] = s;
             m.slot_to_expert[(size_t)s] = e;
             m.slot_last_use[(size_t)s] = 1;
@@ -952,16 +971,48 @@ struct NcEngine::Impl {
         // Allocate VRAM expert pool on Primary GPU
         if (m.vram_slots > 0) {
             cudaSetDevice(g.dev_id);
-            m.d_expert_pool = g.dev_alloc<uint8_t>(m.slot_to_expert.size() * m.vram_expert_bytes(eb), err);
-            if (!m.d_expert_pool) return false;
+            if (m.use_qtip_v2) {
+                m.h_qtip_slots.resize(m.slot_to_expert.size());
+                size_t off = 0;
+                for (int s = 0; s < m.vram_slots; ++s) {
+                    const int e = mxfp4_ids[(size_t)s];
+                    const auto& em = qtip_sidecar.expert_meta(m.moe_ordinal, e);
+                    m.h_qtip_slots[(size_t)s] = QtipSlotDesc{
+                        static_cast<uint32_t>(off >> 8), em.k_w1, em.k_w2, em.codebook_id, 0
+                    };
+                    off += (size_t)em.byte_size;
+                }
+                if ((int)m.slot_to_expert.size() > m.vram_slots) {
+                    int sp_e = (m.vram_slots < (int)mxfp4_ids.size()) ? mxfp4_ids[(size_t)m.vram_slots] : mxfp4_ids.back();
+                    const auto& em = qtip_sidecar.expert_meta(m.moe_ordinal, sp_e);
+                    m.h_qtip_slots[(size_t)m.vram_slots] = QtipSlotDesc{
+                        static_cast<uint32_t>(off >> 8), em.k_w1, em.k_w2, em.codebook_id, 0
+                    };
+                    off += (size_t)em.byte_size;
+                }
+                m.qtip_vram_pool_bytes = off;
+                m.d_expert_pool = g.dev_alloc<uint8_t>(m.qtip_vram_pool_bytes, err);
+                if (!m.d_expert_pool) return false;
+                m.d_qtip_slots = g.dev_alloc<QtipSlotDesc>(m.h_qtip_slots.size(), err);
+                if (!m.d_qtip_slots) return false;
+                NC_CUDA_CHECK(cudaMemcpy(m.d_qtip_slots, m.h_qtip_slots.data(),
+                                         m.h_qtip_slots.size() * sizeof(QtipSlotDesc), cudaMemcpyHostToDevice));
+            } else {
+                m.qtip_vram_pool_bytes = m.slot_to_expert.size() * m.vram_expert_bytes(eb);
+                m.d_expert_pool = g.dev_alloc<uint8_t>(m.qtip_vram_pool_bytes, err);
+                if (!m.d_expert_pool) return false;
+            }
         }
-        // Phase 4 QTIP 3.0bit: load sidecar layer into host shadow, upload su_w1/su_w2 and resident VRAM slots
+        // Phase 4 QTIP 3.0bit / v2: load sidecar layer into host shadow, upload su_w1/su_w2 and resident VRAM slots
         if (m.use_qtip_vram) {
-            const size_t q_layer_bytes = (size_t)E * m.qtip_lay.total();
+            const size_t q_layer_bytes = m.use_qtip_v2
+                ? qtip_sidecar.layer_payload_bytes(m.moe_ordinal)
+                : (size_t)E * m.qtip_lay.total();
             m.qtip_host_shadow.reset(new uint8_t[q_layer_bytes]);
             m.qtip_host_shadow_bytes = q_layer_bytes;
-            if (!qtip_sidecar.read_layer(m.moe_ordinal, m.h_qtip_su_w1, m.h_qtip_su_w2,
-                                         m.qtip_host_shadow.get(), q_layer_bytes, err)) {
+            if (!qtip_sidecar.read_layer_any(m.moe_ordinal, m.h_qtip_su_w1, m.h_qtip_su_w2,
+                                             m.qtip_host_shadow.get(), q_layer_bytes,
+                                             m.qtip_exp_offs, m.qtip_exp_meta, err)) {
                 return false;
             }
             cudaSetDevice(g.dev_id);
@@ -973,8 +1024,8 @@ struct NcEngine::Impl {
             for (int s = 0; s < m.vram_slots; ++s) {
                 int e = mxfp4_ids[(size_t)s];
                 NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_ptr(s, eb),
-                                         m.qtip_host_shadow.get() + (size_t)e * m.qtip_lay.total(),
-                                         m.qtip_lay.total(), cudaMemcpyHostToDevice));
+                                         m.vram_promo_src(e),
+                                         m.qtip_exp_bytes(e), cudaMemcpyHostToDevice));
             }
             if (m.use_qtip_cpu) {
                 // Pure QTIP3 on this layer: CPU reads directly from qtip_host_shadow, skip MXFP4 host_arena!
@@ -1005,7 +1056,7 @@ struct NcEngine::Impl {
         size_t cur_off = 0;
         for (int e = 0; e < E; ++e) {
             auto& sl = m.slices[(size_t)e];
-            if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) {
+            if (in_peer[(size_t)e] || in_vram_pinned[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) {
                 sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = 0;
                 continue;
             }
@@ -1034,7 +1085,7 @@ struct NcEngine::Impl {
         for (int t = 0; t < n_thr; ++t) {
             threads.emplace_back([&, t]() {
                 for (int e = t; e < E; e += n_thr) {
-                    if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) continue;
+                    if (in_peer[(size_t)e] || in_vram_pinned[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) continue;
                     std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                     const auto& sl = m.slices[(size_t)e];
                     std::string lerr;
@@ -1481,6 +1532,14 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     impl_->is_gguf = GgufDir::is_gguf_path(opts.model_dir);
     if (impl_->is_gguf) {
         if (!impl_->gguf.open(opts.model_dir, err)) return false;
+        if (!opts.trunk_override.empty()) {
+            int n_ovr = 0;
+            if (!impl_->gguf.add_override_shard(opts.trunk_override, n_ovr, err)) return false;
+            if (!opts.quiet) {
+                std::fprintf(stderr, "[nc] Trunk override: %d tensors overlaid from %s\n",
+                             n_ovr, opts.trunk_override.c_str());
+            }
+        }
         cfg_ = impl_->gguf.cfg;
     } else {
         if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
@@ -1529,8 +1588,10 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     impl_->qtip_vram_en = false;
     impl_->qtip_cpu_en = false;
     if (opts.expert_quant != "mxfp4") {
-        if (opts.expert_quant != "qtip3" && opts.expert_quant != "qtip3_vram_mxfp4_ram" && opts.expert_quant != "qtip3_hybrid") {
-            err = "Unknown --expert-quant mode: " + opts.expert_quant + " (expected mxfp4, qtip3_vram_mxfp4_ram, or qtip3)";
+        if (opts.expert_quant != "qtip3" && opts.expert_quant != "qtip3_vram_mxfp4_ram" && opts.expert_quant != "qtip3_hybrid" &&
+            opts.expert_quant != "qtip2" && opts.expert_quant != "qtip2_vram_mxfp4_ram" && opts.expert_quant != "qtip2_hybrid") {
+            err = "Unknown --expert-quant mode: " + opts.expert_quant +
+                  " (expected mxfp4, qtip3_vram_mxfp4_ram, qtip3, qtip2_vram_mxfp4_ram, or qtip2)";
             return false;
         }
         if (opts.qtip_sidecar.empty()) {
@@ -1539,9 +1600,10 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
         }
         if (!impl_->qtip_sidecar.open(opts.qtip_sidecar, err)) return false;
         impl_->qtip_vram_en = true;
-        impl_->qtip_cpu_en = (opts.expert_quant == "qtip3");
+        impl_->qtip_cpu_en = (opts.expert_quant == "qtip3" || opts.expert_quant == "qtip2");
         if (!opts.quiet) {
-            std::fprintf(stderr, "[nc] Phase 4 QTIP 3.0bit: mode=%s sidecar=%s L=%u cb=%u layer_mask=0x%08x\n",
+            std::fprintf(stderr, "[nc] Phase 4 QTIP v%d: mode=%s sidecar=%s L=%u cb=%u layer_mask=0x%08x\n",
+                         impl_->qtip_sidecar.format_version,
                          opts.expert_quant.c_str(), opts.qtip_sidecar.c_str(),
                          impl_->qtip_sidecar.hdr.trellis_L, impl_->qtip_sidecar.hdr.codebook_id,
                          impl_->qtip_sidecar.hdr.layer_mask);
@@ -1774,11 +1836,21 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
                 g.qtip_work.partial = g.d_partial;
                 if (!(g.qtip_work.lat_rot = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
                 if (!(g.d_qtip_lut_bf16   = g.dev_alloc<uint16_t>(256, err))) return false;
+                if (!(g.d_qtip_lut_q4_bf16= g.dev_alloc<uint16_t>(16, err))) return false;
                 uint16_t h_lut_bf16[256];
                 for (int li = 0; li < 256; ++li) {
                     h_lut_bf16[li] = GgufDir::f32_to_bf16(impl_->qtip_sidecar.lut[li]);
                 }
                 NC_CUDA_CHECK(cudaMemcpy(g.d_qtip_lut_bf16, h_lut_bf16, 256 * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                uint16_t h_lut_q4_bf16[16];
+                for (int li = 0; li < 16; ++li) {
+                    h_lut_q4_bf16[li] = GgufDir::f32_to_bf16(impl_->qtip_sidecar.lut_q4[li]);
+                }
+                NC_CUDA_CHECK(cudaMemcpy(g.d_qtip_lut_q4_bf16, h_lut_q4_bf16, 16 * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                for (int bi = 0; bi < 2; ++bi) {
+                    if (!(g.d_slab_qtip_slots[bi] = g.dev_alloc<QtipSlotDesc>(64, err))) return false;
+                    NC_CUDA_CHECK(cudaHostAlloc(&g.h_slab_qtip_slots[bi], 64 * sizeof(QtipSlotDesc), cudaHostAllocDefault));
+                }
             }
             if(impl_->mx_q8){
                 int blocks=6*(L+K*I)/32;
@@ -2413,13 +2485,39 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
         }
         for (auto* mp : gpu_moes) {
             if (impl_->qtip_vram_en && impl_->qtip_sidecar.has_layer(mp->moe_ordinal)) {
-                mp->use_qtip_vram   = true;
-                mp->use_qtip_cpu    = impl_->qtip_cpu_en;
-                mp->qtip_lay        = QtipExpertLayout::make(I, L);
-                mp->qtip_L_bits     = (int)impl_->qtip_sidecar.hdr.trellis_L;
-                mp->qtip_codebook_id= (int)impl_->qtip_sidecar.hdr.codebook_id;
-                mp->d_qtip_lut_bf16 = g.d_qtip_lut_bf16;
-                mp->h_qtip_lut_f32  = impl_->qtip_sidecar.lut;
+                mp->use_qtip_vram      = true;
+                mp->use_qtip_cpu       = impl_->qtip_cpu_en;
+                mp->use_qtip_v2        = (impl_->qtip_sidecar.format_version == 2);
+                mp->qtip_lay           = QtipExpertLayout::make(I, L);
+                mp->qtip_L_bits        = (int)impl_->qtip_sidecar.hdr.trellis_L;
+                mp->qtip_codebook_id   = (int)impl_->qtip_sidecar.hdr.codebook_id;
+                mp->d_qtip_lut_bf16    = g.d_qtip_lut_bf16;
+                mp->d_qtip_lut_q4_bf16 = g.d_qtip_lut_q4_bf16;
+                mp->h_qtip_lut_f32     = impl_->qtip_sidecar.lut;
+                mp->h_qtip_lut_q4_f32  = impl_->qtip_sidecar.lut_q4;
+                if (mp->use_qtip_v2) {
+                    int t1_cnt = 0;
+                    size_t t1_b = 0, t2_b = 0;
+                    for (int e = 0; e < cfg_.num_experts; ++e) {
+                        const auto& em = impl_->qtip_sidecar.expert_meta(mp->moe_ordinal, e);
+                        if (em.flags & QTIP_EXP_FLAG_VRAM_PREFERRED) {
+                            ++t1_cnt;
+                            t1_b = std::max(t1_b, (size_t)em.byte_size);
+                        } else {
+                            t2_b = std::max(t2_b, (size_t)em.byte_size);
+                        }
+                    }
+                    if (t1_cnt == 0 || t1_cnt == cfg_.num_experts) {
+                        mp->qtip_tier1_count = 0;
+                        size_t u_b = std::max(t1_b, t2_b);
+                        mp->qtip_tier1_bytes = u_b;
+                        mp->qtip_tier2_bytes = u_b;
+                    } else {
+                        mp->qtip_tier1_count = t1_cnt;
+                        mp->qtip_tier1_bytes = t1_b;
+                        mp->qtip_tier2_bytes = t2_b;
+                    }
+                }
             }
         }
 
@@ -2433,22 +2531,24 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
         bool separate=has_draft && opts.draft_slots>=0;
         if(separate){
             bool draft_spare=impl_->cache_budget && opts.draft_slots>0 && opts.draft_slots<cfg_.num_experts;
-            size_t bytes=size_t(opts.draft_slots+int(draft_spare))*impl_->mtp.moe.vram_expert_bytes(impl_->eb);
+            size_t bytes=impl_->mtp.moe.vram_pool_bytes_for_slots(opts.draft_slots, impl_->eb, draft_spare);
             if(bytes>avail_b){err="not enough memory for draft slots";return false;}
             avail_b-=bytes;
         }
         int requested=gi==n_gpus-1 && opts.last_slots>=0 ? opts.last_slots : opts.fixed_slots;
         int uniform=int(gpu_moes.size())-int(separate);
         if (uniform) {
-            size_t sum_slot_bytes = 0;
-            for (int ui = 0; ui < uniform; ++ui) sum_slot_bytes += gpu_moes[(size_t)ui]->vram_expert_bytes(impl_->eb);
-            slots_per_layer = (int)(avail_b / std::max<size_t>(sum_slot_bytes, 1));
-            // Charge a spare to partial layers only. Do not round away
-            // the spare before handling a fixed 511-slot request.
-            if(impl_->cache_budget && slots_per_layer>0 &&
-               (slots_per_layer<cfg_.num_experts || (requested>=0 && requested<cfg_.num_experts)))
-                --slots_per_layer;
-            slots_per_layer=std::min(slots_per_layer,cfg_.num_experts);
+            int best_s = 0;
+            for (int s = 1; s <= cfg_.num_experts; ++s) {
+                const bool need_spare = impl_->cache_budget && (s < cfg_.num_experts);
+                size_t tot_s = 0;
+                for (int ui = 0; ui < uniform; ++ui) {
+                    tot_s += gpu_moes[(size_t)ui]->vram_pool_bytes_for_slots(s, impl_->eb, need_spare);
+                }
+                if (tot_s <= avail_b) best_s = s;
+                else break;
+            }
+            slots_per_layer = best_s;
         }
         if(requested>=0 && uniform){
             if (!impl_->stable || slots_per_layer<requested){
@@ -2458,9 +2558,27 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
         }
         int extra=opts.reclaim_prefill ? SplitArena::extra(g.arena_bytes,impl_->eb.total(),trunk,slots_per_layer) : 0;
         int borrowed_layer=0;
-        if(impl_->split_fast && !opts.quiet)std::fprintf(stderr,
-            "[split] gpu=%d trunk=%d fixed=%d decode=%d draft=%d reserve=%zu\n",gi,trunk,
-            slots_per_layer,slots_per_layer+extra,has_draft?(separate?opts.draft_slots:slots_per_layer):0,reserve_b);
+        if(impl_->split_fast && !opts.quiet) {
+            double prior_hit_pct = 0.0;
+            if (slots_per_layer > 0 && slots_per_layer < cfg_.num_experts &&
+                cfg_.num_experts == kNemoChonkPriorExperts && impl_->profile.empty()) {
+                double tot_p = 0.0, top_p = 0.0;
+                for (int l = 0; l < kNemoChonkPriorLayers; ++l) {
+                    std::vector<uint16_t> w(kNemoChonkPriorExperts);
+                    for (int e = 0; e < kNemoChonkPriorExperts; ++e) {
+                        w[(size_t)e] = nemochonk_gguf_prior_u16(l, e);
+                        tot_p += (double)w[(size_t)e];
+                    }
+                    std::nth_element(w.begin(), w.begin() + slots_per_layer, w.end(), std::greater<uint16_t>());
+                    for (int s = 0; s < slots_per_layer; ++s) top_p += (double)w[(size_t)s];
+                }
+                if (tot_p > 0.0) prior_hit_pct = 100.0 * top_p / tot_p;
+            }
+            std::fprintf(stderr,
+                "[split] gpu=%d trunk=%d fixed=%d decode=%d draft=%d reserve=%zu%s\n",gi,trunk,
+                slots_per_layer,slots_per_layer+extra,has_draft?(separate?opts.draft_slots:slots_per_layer):0,reserve_b,
+                prior_hit_pct > 0.0 ? (" prior=Strata28x512(est_hit=" + std::to_string((int)(prior_hit_pct + 0.5)) + "%)").c_str() : "");
+        }
         if(rank>=0 && slots_per_layer!=512){err="TP4 requires 512 resident experts";return false;}
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
         for (auto* mp : gpu_moes) {
@@ -2499,7 +2617,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
             total_vram_exp += mp->vram_slots;
             total_peer_exp += mp->peer_vram_slots;
             total_ram_bytes += mp->host_arena_bytes;
-            placement_.expert_vram_gib[(size_t)gi] += (double)(mp->slot_to_expert.size() * mp->vram_expert_bytes(impl_->eb)) / (1024.0 * 1024.0 * 1024.0);
+            placement_.expert_vram_gib[(size_t)gi] += (double)(mp->use_qtip_v2 ? mp->qtip_vram_pool_bytes : (mp->slot_to_expert.size() * mp->vram_expert_bytes(impl_->eb))) / (1024.0 * 1024.0 * 1024.0);
             placement_.peer_expert_vram_gib += (double)((size_t)mp->peer_vram_slots * impl_->eb.total()) / (1024.0 * 1024.0 * 1024.0);
         }
         if(opts.split_profile){
@@ -3024,7 +3142,10 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                     auto& bw = impl_->blocks[(size_t)mb];
                     auto& m = bw.moe;
 
-                    // Poll any pending async promo & observe router counts for cache_warm
+                    // Poll any pending async promo & synchronize stream before non-decode pool steps (#11187)
+                    if (m.promo_ev != nullptr && (m.promo_in_flight || (m.adaptive && m.adaptive->pending >= 0))) {
+                        NC_CUDA_CHECK(cudaStreamWaitEvent(g.stream, m.promo_ev, 0));
+                    }
                     if (m.promo_in_flight && m.promo_ev != nullptr && cudaEventQuery(m.promo_ev) == cudaSuccess) {
                         m.expert_to_slot[(size_t)m.promo_cand] = m.promo_slot;
                         m.slot_to_expert[(size_t)m.promo_slot] = m.promo_cand;
@@ -4200,6 +4321,203 @@ bool nc_test_hip_qtip3_wmma_parity(double& out_cos, double& out_max_abs) {
     out_cos = (na > 0 && nb > 0) ? (dot / std::sqrt(na * nb)) : 0.0;
     out_max_abs = mabs;
     return ok && out_cos >= 0.9995 && out_max_abs <= 0.02;
+#endif
+}
+
+// Mixed QTIP v2 GPU Wave32 (split_hot_qtip T=1 & T=4) + WMMA (launch_qtip3_batch_wmma) parity test:
+// 10 distinct experts per token: e=0..2 K3 HYB_Q8, e=3..6 K2 HYB_Q4, e=7..9 K2/K3 (2.5bit) HYB_Q8!
+bool nc_test_hip_qtip_v2_parity(double& out_cos_hot, double& out_cos_wmma, double& out_max_abs) {
+    out_cos_hot = 0.0; out_cos_wmma = 0.0; out_max_abs = 999.0;
+#if !defined(__HIP_PLATFORM_AMD__)
+    out_cos_hot = 1.0; out_cos_wmma = 1.0; out_max_abs = 0.0;
+    return true;
+#else
+    const int L = 768, I = 4096, E = 10, T = 4;
+    QtipExpertLayout lays[E];
+    uint8_t kw1s[E], kw2s[E], cbs[E];
+    for (int e = 0; e < E; ++e) {
+        if (e < 3)      { kw1s[e] = 3; kw2s[e] = 3; cbs[e] = 3; }
+        else if (e < 7) { kw1s[e] = 2; kw2s[e] = 2; cbs[e] = 5; }
+        else            { kw1s[e] = 2; kw2s[e] = 3; cbs[e] = 3; }
+        lays[e] = QtipExpertLayout::make(I, L, kw1s[e], kw2s[e]);
+    }
+
+    auto rng_u32 = [](uint32_t& s) { s = s * 1664525u + 1013904223u; return s; };
+    uint32_t st = 13579246u;
+
+    std::vector<float> h_lut(256), h_lut_q4(16);
+    std::vector<uint16_t> h_lut_bf16(256), h_lut_q4_bf16(16);
+    auto to_bf16_round = [](float v, uint16_t& bf, float& f_out) {
+        uint32_t u; std::memcpy(&u, &v, 4);
+        u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+        bf = (uint16_t)(u >> 16);
+        std::memcpy(&f_out, &u, 4);
+    };
+    for (int i = 0; i < 256; ++i) to_bf16_round(((float)i / 127.5f - 1.0f) * 1.4f, h_lut_bf16[i], h_lut[i]);
+    for (int i = 0; i < 16;  ++i) to_bf16_round(((float)i / 7.5f   - 1.0f) * 1.4f, h_lut_q4_bf16[i], h_lut_q4[i]);
+
+    std::vector<float> h_su1(L), h_su2(I);
+    for (int i = 0; i < L; ++i) h_su1[i] = (rng_u32(st) & 1) ? 1.0f : -1.0f;
+    for (int i = 0; i < I; ++i) h_su2[i] = (rng_u32(st) & 1) ? 1.0f : -1.0f;
+
+    QtipSlotDesc h_slots[E]{};
+    size_t tot_pool = 0;
+    for (int e = 0; e < E; ++e) {
+        h_slots[e] = QtipSlotDesc{static_cast<uint32_t>(tot_pool >> 8), kw1s[e], kw2s[e], cbs[e], 0};
+        tot_pool += lays[e].total();
+    }
+    std::vector<uint8_t> h_pool(tot_pool, 0);
+    for (int e = 0; e < E; ++e) {
+        uint8_t* bp = h_pool.data() + ((size_t)h_slots[e].off_256 << 8);
+        for (size_t i = 0; i < lays[e].off_w1_sv(); ++i) bp[i] = (uint8_t)(rng_u32(st) & 0xFF);
+        auto* sv1 = reinterpret_cast<uint16_t*>(bp + lays[e].off_w1_sv());
+        for (int r = 0; r < I; ++r) sv1[r] = 0x2C00; // 0.0625
+        for (size_t i = 0; i < lays[e].w2_trellis; ++i) bp[lays[e].off_w2_trellis() + i] = (uint8_t)(rng_u32(st) & 0xFF);
+        auto* sv2 = reinterpret_cast<uint16_t*>(bp + lays[e].off_w2_sv());
+        for (int r = 0; r < L; ++r) sv2[r] = 0x2C00; // 0.0625
+    }
+
+    std::vector<uint16_t> h_x_bf16((size_t)T * L);
+    std::vector<float> h_x_f32((size_t)T * L);
+    for (size_t i = 0; i < h_x_f32.size(); ++i) {
+        float v = ((float)(int32_t)(rng_u32(st) & 0xFFFF) / 32768.0f - 1.0f) * 0.4f;
+        to_bf16_round(v, h_x_bf16[i], h_x_f32[i]);
+    }
+
+    // Distinct Top-10 experts per token (t=0..3) -> max 4 hits/expert (exact split_hot geometry!)
+    int h_ids[40];
+    float h_wts[40];
+    std::vector<std::vector<hip_wmma::PairRef>> exp_pairs(E);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < 10; ++k) {
+            int e = (t * 3 + k) % E;
+            float w = 0.08f + 0.01f * k;
+            h_ids[t * 10 + k] = e;
+            h_wts[t * 10 + k] = w;
+            exp_pairs[(size_t)e].push_back({t, k, w});
+        }
+    }
+
+    std::vector<float> ref((size_t)T * L, 0.0f);
+    {
+        CpuMxfp4Pool cpu(4, true, false);
+        std::vector<CpuExpertGroup> grps;
+        for (int e = 0; e < E; ++e) {
+            const uint8_t* bp = h_pool.data() + ((size_t)h_slots[e].off_256 << 8);
+            for (size_t i = 0; i < exp_pairs[(size_t)e].size(); i += 8) {
+                CpuExpertGroup cg{};
+                cg.fmt = ExpertFmt::QTIP3;
+                cg.w1_packed = bp; cg.w1_scale = bp + lays[e].off_w1_sv();
+                cg.w2_packed = bp + lays[e].off_w2_trellis(); cg.w2_scale = bp + lays[e].off_w2_sv();
+                cg.qtip_su_w1 = h_su1.data(); cg.qtip_su_w2 = h_su2.data();
+                cg.qtip_lut = (cbs[e] == 5) ? h_lut_q4.data() : h_lut.data();
+                cg.qtip_L_bits = 14; cg.qtip_cb = cbs[e];
+                cg.qtip_k_w1 = kw1s[e]; cg.qtip_k_w2 = kw2s[e];
+                cg.count = (int)std::min<size_t>(8, exp_pairs[(size_t)e].size() - i);
+                for (int j = 0; j < cg.count; ++j) {
+                    cg.token_idx[j] = exp_pairs[(size_t)e][i + j].tok;
+                    cg.weight[j]    = exp_pairs[(size_t)e][i + j].wt;
+                }
+                grps.push_back(cg);
+            }
+        }
+        cpu.run_groups(grps.data(), (int)grps.size(), h_x_f32.data(), ref.data(), T, L, I, 16.0f);
+    }
+
+    uint8_t* d_pool = nullptr;
+    QtipSlotDesc* d_slots = nullptr;
+    __nv_bfloat16 *d_x = nullptr, *d_xrot = nullptr, *d_inter = nullptr;
+    float *d_su1 = nullptr, *d_su2 = nullptr, *d_partial = nullptr, *d_acc_hot = nullptr, *d_acc_t1 = nullptr, *d_acc_wmma = nullptr, *d_wts = nullptr;
+    int *d_ids = nullptr, *d_meta = nullptr;
+    uint16_t *d_lut = nullptr, *d_lut_q4 = nullptr;
+    sm86::mx::Tile* d_tiles = nullptr;
+
+    std::vector<std::pair<int, int>> es_list;
+    for (int e = 0; e < E; ++e) es_list.push_back({e, e});
+    hip_wmma::BatchWorklist wl;
+    std::vector<int> stamp, to_aidx;
+    std::vector<std::vector<std::pair<int, int>>> tkp;
+    int sgen = 0;
+    hip_wmma::build_batch_worklist(es_list, exp_pairs, T, wl, stamp, to_aidx, tkp, sgen, false);
+    const size_t meta_ints = hip_wmma::DeviceWorkBuf::meta_ints_needed(wl.np, T);
+
+    cudaMalloc(&d_pool, h_pool.size());
+    cudaMalloc(&d_slots, sizeof(h_slots));
+    cudaMalloc(&d_x, h_x_bf16.size() * 2);
+    cudaMalloc(&d_xrot, h_x_bf16.size() * 2);
+    cudaMalloc(&d_inter, (size_t)40 * I * 2);
+    cudaMalloc(&d_partial, (size_t)40 * L * 4);
+    cudaMalloc(&d_acc_hot, (size_t)T * L * 4);
+    cudaMalloc(&d_acc_t1, (size_t)L * 4);
+    cudaMalloc(&d_acc_wmma, (size_t)T * L * 4);
+    cudaMalloc(&d_su1, L * 4);
+    cudaMalloc(&d_su2, I * 4);
+    cudaMalloc(&d_lut, 256 * 2);
+    cudaMalloc(&d_lut_q4, 16 * 2);
+    cudaMalloc(&d_ids, sizeof(h_ids));
+    cudaMalloc(&d_wts, sizeof(h_wts));
+    cudaMalloc(&d_tiles, 64 * sizeof(sm86::mx::Tile));
+    cudaMalloc(&d_meta, meta_ints * 4);
+
+    cudaMemcpy(d_pool, h_pool.data(), h_pool.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_slots, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_x, h_x_bf16.data(), h_x_bf16.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_su1, h_su1.data(), L * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_su2, h_su2.data(), I * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_lut, h_lut_bf16.data(), 256 * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_lut_q4, h_lut_q4_bf16.data(), 16 * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ids, h_ids, sizeof(h_ids), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wts, h_wts, sizeof(h_wts), cudaMemcpyHostToDevice);
+    cudaMemset(d_acc_hot, 0, (size_t)T * L * 4);
+    cudaMemset(d_acc_t1, 0, (size_t)L * 4);
+    cudaMemset(d_acc_wmma, 0, (size_t)T * L * 4);
+
+    sm86::qtip::QtipPool qpool{d_pool, 0, 0, 0, 0, nullptr, d_su1, d_su2, d_lut, 14, 3, d_lut_q4, d_slots};
+    sm86::qtip::QtipWork qwork{d_tiles, d_xrot, d_inter, d_partial};
+
+    // 1a) Wave32 split_hot_qtip T=1 (k_qtip_v2_gemv_split1)
+    sm86::qtip::split_hot_qtip(d_x, qpool, d_ids, d_wts, qwork, d_acc_t1, 1, I, 0, nullptr, 16.0f);
+    // 1b) Wave32 split_hot_qtip T=4 (k_qtip_v2_vecpair)
+    sm86::qtip::split_hot_qtip(d_x, qpool, d_ids, d_wts, qwork, d_acc_hot, T, I, 0, nullptr, 16.0f);
+
+    // 2) WMMA launch_qtip3_batch_wmma
+    sm86::qtip::k_had128_su_bf16<<<T * (L / 128), 32, 0, 0>>>(d_x, d_su1, d_xrot, L);
+    hip_wmma::DeviceWorkBuf db{};
+    db.d_inter = d_inter; db.d_partial = d_partial;
+    db.d_meta = d_meta; db.d_meta_ints = meta_ints; db.max_pairs = wl.np;
+    bool ok = hip_wmma::launch_qtip3_batch_wmma(qpool, d_xrot, d_acc_wmma, wl, db, I, 16.0f, 0);
+    cudaDeviceSynchronize();
+    ok &= (cudaGetLastError() == cudaSuccess);
+
+    std::vector<float> got_hot((size_t)T * L, 0.0f), got_t1((size_t)L, 0.0f), got_wmma((size_t)T * L, 0.0f);
+    cudaMemcpy(got_hot.data(), d_acc_hot, got_hot.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(got_t1.data(), d_acc_t1, got_t1.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(got_wmma.data(), d_acc_wmma, got_wmma.size() * 4, cudaMemcpyDeviceToHost);
+
+    cudaFree(d_pool); cudaFree(d_slots); cudaFree(d_x); cudaFree(d_xrot);
+    cudaFree(d_inter); cudaFree(d_partial); cudaFree(d_acc_hot); cudaFree(d_acc_t1); cudaFree(d_acc_wmma);
+    cudaFree(d_su1); cudaFree(d_su2); cudaFree(d_lut); cudaFree(d_lut_q4);
+    cudaFree(d_ids); cudaFree(d_wts); cudaFree(d_tiles); cudaFree(d_meta);
+
+    auto calc_err = [&](const float* got, size_t n, double& c_out, double& m_out) {
+        double dot = 0, na = 0, nb = 0, mabs = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(got[i])) { ok = false; return; }
+            dot += (double)ref[i] * got[i];
+            na += (double)ref[i] * ref[i];
+            nb += (double)got[i] * got[i];
+            mabs = std::max(mabs, std::abs((double)ref[i] - got[i]));
+        }
+        c_out = (na > 0 && nb > 0) ? (dot / std::sqrt(na * nb)) : 0.0;
+        m_out = mabs;
+    };
+    double mh = 0, mt1 = 0, mw = 0, cos_t1 = 0;
+    calc_err(got_hot.data(), ref.size(), out_cos_hot, mh);
+    calc_err(got_t1.data(), (size_t)L, cos_t1, mt1);
+    calc_err(got_wmma.data(), ref.size(), out_cos_wmma, mw);
+    out_cos_hot = std::min(out_cos_hot, cos_t1);
+    out_max_abs = std::max({mh, mt1, mw});
+    return ok && out_cos_hot >= 0.9995 && out_cos_wmma >= 0.9995 && out_max_abs <= 0.02;
 #endif
 }
 

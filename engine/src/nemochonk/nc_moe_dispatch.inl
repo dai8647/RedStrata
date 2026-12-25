@@ -24,17 +24,38 @@
 
     static inline void fill_cpu_group_ptrs(const MoeLayerWeights& m, int e, CpuExpertGroup& cg) noexcept {
         if (m.use_qtip_cpu) {
-            const uint8_t* base = m.qtip_host_shadow.get() + (size_t)e * m.qtip_lay.total();
-            cg.fmt        = ExpertFmt::QTIP3;
-            cg.w1_packed  = base;
-            cg.w1_scale   = base + m.qtip_lay.off_w1_sv();
-            cg.w2_packed  = base + m.qtip_lay.off_w2_trellis();
-            cg.w2_scale   = base + m.qtip_lay.off_w2_sv();
-            cg.qtip_su_w1 = m.h_qtip_su_w1.data();
-            cg.qtip_su_w2 = m.h_qtip_su_w2.data();
-            cg.qtip_lut   = m.h_qtip_lut_f32;
-            cg.qtip_L_bits= m.qtip_L_bits;
-            cg.qtip_cb    = m.qtip_codebook_id;
+            if (m.use_qtip_v2 && (size_t)e < m.qtip_exp_meta.size()) {
+                const auto& em = m.qtip_exp_meta[(size_t)e];
+                const auto lay = QtipExpertLayout::make((int)m.h_qtip_su_w2.size(), (int)m.h_qtip_su_w1.size(),
+                                                        em.k_w1, em.k_w2);
+                const uint8_t* base = m.qtip_host_shadow.get() + m.qtip_exp_offs[(size_t)e];
+                cg.fmt        = ExpertFmt::QTIP3;
+                cg.w1_packed  = base;
+                cg.w1_scale   = base + lay.off_w1_sv();
+                cg.w2_packed  = base + lay.off_w2_trellis();
+                cg.w2_scale   = base + lay.off_w2_sv();
+                cg.qtip_su_w1 = m.h_qtip_su_w1.data();
+                cg.qtip_su_w2 = m.h_qtip_su_w2.data();
+                cg.qtip_lut   = (em.codebook_id == QTIP_CODEBOOK_HYB_Q4) ? m.h_qtip_lut_q4_f32 : m.h_qtip_lut_f32;
+                cg.qtip_L_bits= m.qtip_L_bits;
+                cg.qtip_cb    = (int)em.codebook_id;
+                cg.qtip_k_w1  = (int)em.k_w1;
+                cg.qtip_k_w2  = (int)em.k_w2;
+            } else {
+                const uint8_t* base = m.qtip_host_shadow.get() + (size_t)e * m.qtip_lay.total();
+                cg.fmt        = ExpertFmt::QTIP3;
+                cg.w1_packed  = base;
+                cg.w1_scale   = base + m.qtip_lay.off_w1_sv();
+                cg.w2_packed  = base + m.qtip_lay.off_w2_trellis();
+                cg.w2_scale   = base + m.qtip_lay.off_w2_sv();
+                cg.qtip_su_w1 = m.h_qtip_su_w1.data();
+                cg.qtip_su_w2 = m.h_qtip_su_w2.data();
+                cg.qtip_lut   = m.h_qtip_lut_f32;
+                cg.qtip_L_bits= m.qtip_L_bits;
+                cg.qtip_cb    = m.qtip_codebook_id;
+                cg.qtip_k_w1  = 3;
+                cg.qtip_k_w2  = 3;
+            }
         } else {
             cg.fmt       = m.slices[(size_t)e].fmt;
             cg.w1_packed = m.host_w1_p(e);
@@ -53,7 +74,8 @@
                 m.qtip_lay.off_w1_sv(), m.qtip_lay.off_w2_trellis(), m.qtip_lay.off_w2_sv(),
                 use_extra ? m.borrowed : nullptr,
                 m.d_qtip_su_w1, m.d_qtip_su_w2, m.d_qtip_lut_bf16,
-                m.qtip_L_bits, m.qtip_codebook_id
+                m.qtip_L_bits, m.qtip_codebook_id,
+                m.d_qtip_lut_q4_bf16, m.use_qtip_v2 ? m.d_qtip_slots : nullptr
             };
             sm86::qtip::split_hot_qtip(g.d_latent_in, qpool, g.d_topk_ids, g.d_topk_wts,
                                        g.qtip_work, g.d_latent_accum, T, cfg.expert_hidden_dim,
@@ -217,9 +239,9 @@
                     }
                     if(admit && (!m.use_qtip_vram || m.qtip_host_shadow)){
                         int e=policy->choose(active,count);
-                        if(e>=0 && policy->victim(m.slot_to_expert,e)>=0){
+                        if(e>=0 && m.qtip_can_promote_expert(e) && policy->victim(m.slot_to_expert,e)>=0){
                             policy->submit(e,m.gpu_slot_ptr(policy->spare,eb),m.vram_promo_src(e),
-                                           m.vram_expert_bytes(eb),g.copy_stream,m.promo_ev);
+                                           m.vram_promo_bytes(e,eb),g.copy_stream,m.promo_ev);
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
                             (void)cudaStreamQuery(g.copy_stream);
 #endif
@@ -575,12 +597,24 @@
                     cudaStreamWaitEvent(g.copy_stream, g.used[apto_buf], 0);
                     sm86::mx::SlabMap smap;
                     std::fill_n(smap.slot, 512, short(-1));
-                    const size_t apto_eb = m.vram_expert_bytes(eb);
+                    const size_t apto_stride = m.vram_expert_bytes(eb);
                     for (int j = 0; j < n_gpu; ++j) {
                         int e = deque_items[(size_t)(n_cpu + j)].first;
                         smap.slot[e] = (short)j;
-                        cudaMemcpyAsync(g.slab[apto_buf] + (size_t)j * apto_eb, m.vram_promo_src(e), apto_eb,
+                        const size_t cbytes = m.vram_promo_bytes(e, eb);
+                        cudaMemcpyAsync(g.slab[apto_buf] + (size_t)j * apto_stride, m.vram_promo_src(e), cbytes,
                                         cudaMemcpyHostToDevice, g.copy_stream);
+                        if (m.use_qtip_v2) {
+                            const auto& em = m.qtip_exp_meta[(size_t)e];
+                            g.h_slab_qtip_slots[apto_buf][j] = QtipSlotDesc{
+                                static_cast<uint32_t>(((size_t)j * apto_stride) >> 8),
+                                em.k_w1, em.k_w2, em.codebook_id, 0
+                            };
+                        }
+                    }
+                    if (m.use_qtip_v2) {
+                        cudaMemcpyAsync(g.d_slab_qtip_slots[apto_buf], g.h_slab_qtip_slots[apto_buf],
+                                        (size_t)n_gpu * sizeof(QtipSlotDesc), cudaMemcpyHostToDevice, g.copy_stream);
                     }
                     cudaEventRecord(g.ready[apto_buf], g.copy_stream);
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
@@ -592,7 +626,8 @@
                             g.slab[apto_buf], m.qtip_lay.total(),
                             m.qtip_lay.off_w1_sv(), m.qtip_lay.off_w2_trellis(), m.qtip_lay.off_w2_sv(),
                             nullptr, m.d_qtip_su_w1, m.d_qtip_su_w2, m.d_qtip_lut_bf16,
-                            m.qtip_L_bits, m.qtip_codebook_id
+                            m.qtip_L_bits, m.qtip_codebook_id,
+                            m.d_qtip_lut_q4_bf16, m.use_qtip_v2 ? g.d_slab_qtip_slots[apto_buf] : nullptr
                         };
                         sm86::qtip::split_slab_add_qtip(g.d_latent_in, slab_qpool, g.d_topk_ids, g.d_topk_wts, g.qtip_work,
                             g.d_latent_accum, T, cfg.expert_hidden_dim, g.stream, smap, cfg.clamp_scale);
@@ -619,9 +654,9 @@
                     const int* cand_arr = (T >= 3 && prio_cnt > 0) ? prio_active : active;
                     const int  cand_cnt = (T >= 3 && prio_cnt > 0) ? prio_cnt : count;
                     int e = policy->choose(cand_arr, cand_cnt);
-                    if (e >= 0 && policy->victim(m.slot_to_expert, e) >= 0) {
+                    if (e >= 0 && m.qtip_can_promote_expert(e) && policy->victim(m.slot_to_expert, e) >= 0) {
                         policy->submit(e, m.gpu_slot_ptr(policy->spare, eb), m.vram_promo_src(e),
-                                       m.vram_expert_bytes(eb), g.copy_stream, m.promo_ev);
+                                       m.vram_promo_bytes(e, eb), g.copy_stream, m.promo_ev);
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
                         (void)cudaStreamQuery(g.copy_stream);
 #endif
@@ -735,13 +770,13 @@
         if (!plan.promote_candidates.empty() && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr &&
             (!m.use_qtip_vram || m.qtip_host_shadow)) {
             int cand = plan.promote_candidates[0];
-            if (m.expert_to_slot[(size_t)cand] < 0) {
+            if (m.expert_to_slot[(size_t)cand] < 0 && m.qtip_can_promote_expert(cand)) {
                 int ri = g.promo_ring_cur;
                 if (g.h_promo_ring[ri] != nullptr && cudaEventQuery(g.promo_ring_ev[ri]) == cudaSuccess) {
                     int victim_slot = -1;
                     uint64_t best_ts = UINT64_MAX;
                     uint64_t cur_epoch_min = m.lru_clock > 40 ? (m.lru_clock - 40) : 0;
-                    for (int sl = 0; sl < m.vram_slots; ++sl) {
+                    for (int sl = m.qtip_vram_k3_slots; sl < m.vram_slots; ++sl) {
                         if (m.slot_last_use[(size_t)sl] < best_ts && m.slot_last_use[(size_t)sl] < cur_epoch_min) {
                             best_ts = m.slot_last_use[(size_t)sl];
                             victim_slot = sl;
@@ -751,9 +786,10 @@
                         int old_e = m.slot_to_expert[(size_t)victim_slot];
                         if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
                         m.slot_to_expert[(size_t)victim_slot] = -1;
-                        std::memcpy(g.h_promo_ring[ri], m.vram_promo_src(cand), m.vram_expert_bytes(eb));
+                        const size_t pbytes = m.vram_promo_bytes(cand, eb);
+                        std::memcpy(g.h_promo_ring[ri], m.vram_promo_src(cand), pbytes);
                         cudaMemcpyAsync(m.gpu_slot_ptr(victim_slot, eb),
-                                        g.h_promo_ring[ri], m.vram_expert_bytes(eb),
+                                        g.h_promo_ring[ri], pbytes,
                                         cudaMemcpyHostToDevice, g.copy_stream);
                         cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
                         cudaEventRecord(m.promo_ev, g.copy_stream);

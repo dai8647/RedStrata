@@ -75,30 +75,71 @@ struct MoeLayerWeights {
     uint8_t* d_expert_pool = nullptr;
     int vram_slots = 0;
 
-    // Phase 4 QTIP 3.0bit per-layer state (opt-in via --expert-quant + --qtip-sidecar)
+    // Phase 4 QTIP 3.0bit / v2 mixed-precision per-layer state (opt-in via --expert-quant + --qtip-sidecar)
     int moe_ordinal = -1;
     bool use_qtip_vram = false;
     bool use_qtip_cpu = false;
+    bool use_qtip_v2 = false;
     QtipExpertLayout qtip_lay{};
     int qtip_L_bits = 14;
     int qtip_codebook_id = 3;
     float* d_qtip_su_w1 = nullptr;
     float* d_qtip_su_w2 = nullptr;
     uint16_t* d_qtip_lut_bf16 = nullptr;
+    uint16_t* d_qtip_lut_q4_bf16 = nullptr;
+    QtipSlotDesc* d_qtip_slots = nullptr;
+    std::vector<QtipSlotDesc> h_qtip_slots;
     std::vector<float> h_qtip_su_w1;
     std::vector<float> h_qtip_su_w2;
     const float* h_qtip_lut_f32 = nullptr;
+    const float* h_qtip_lut_q4_f32 = nullptr;
     std::unique_ptr<uint8_t[]> qtip_host_shadow;
     size_t qtip_host_shadow_bytes = 0;
+    std::vector<size_t> qtip_exp_offs;
+    std::vector<QtipV2ExpertMeta> qtip_exp_meta;
+    int qtip_tier1_count = 0;      // count of vram_preferred (Tier-1) experts in sidecar for this layer
+    int qtip_vram_k3_slots = 0;    // pinned Tier-1 slots [0..qtip_vram_k3_slots-1] in mixed layer (0 if uniform)
+    size_t qtip_tier1_bytes = 0;   // Tier-1 expert payload bytes (e.g., 2,369,024 B)
+    size_t qtip_tier2_bytes = 0;   // Tier-2 / uniform expert payload bytes (e.g., 1,582,592 B)
+    size_t qtip_vram_pool_bytes = 0;
     bool qtip_registered = false;
 
+    size_t qtip_exp_bytes(int e) const noexcept {
+        return (use_qtip_v2 && (size_t)e < qtip_exp_meta.size())
+            ? (size_t)qtip_exp_meta[(size_t)e].byte_size
+            : qtip_lay.total();
+    }
+    bool qtip_can_promote_expert(int e) const noexcept {
+        if (!use_qtip_v2 || qtip_vram_k3_slots <= 0) return true;
+        return qtip_exp_bytes(e) == qtip_tier2_bytes;
+    }
     size_t vram_expert_bytes(const ExpertBytes& eb) const noexcept {
-        return use_qtip_vram ? qtip_lay.total() : eb.total();
+        if (!use_qtip_vram) return eb.total();
+        if (use_qtip_v2) return std::max(qtip_tier1_bytes, qtip_tier2_bytes);
+        return qtip_lay.total();
+    }
+    size_t vram_promo_bytes(int e, const ExpertBytes& eb) const noexcept {
+        return use_qtip_vram ? qtip_exp_bytes(e) : eb.total();
+    }
+    size_t vram_pool_bytes_for_slots(int n_slots, const ExpertBytes& eb, bool with_spare) const noexcept {
+        if (!use_qtip_vram) return (size_t)(n_slots + (with_spare ? 1 : 0)) * eb.total();
+        if (!use_qtip_v2)   return (size_t)(n_slots + (with_spare ? 1 : 0)) * qtip_lay.total();
+        const int t1 = std::min(n_slots, qtip_tier1_count);
+        const int t2 = std::max(0, n_slots - t1);
+        const size_t sp_b = with_spare ? ((t2 > 0 || qtip_tier1_count == 0) ? qtip_tier2_bytes : qtip_tier1_bytes) : 0;
+        return (size_t)t1 * qtip_tier1_bytes + (size_t)t2 * qtip_tier2_bytes + sp_b;
     }
     const uint8_t* vram_promo_src(int e) const noexcept {
-        return use_qtip_vram ? (qtip_host_shadow.get() + (size_t)e * qtip_lay.total()) : host_w1_p(e);
+        if (!use_qtip_vram) return host_w1_p(e);
+        if (use_qtip_v2 && (size_t)e < qtip_exp_offs.size()) {
+            return qtip_host_shadow.get() + qtip_exp_offs[(size_t)e];
+        }
+        return qtip_host_shadow.get() + (size_t)e * qtip_lay.total();
     }
     uint8_t* gpu_slot_ptr(int slot, const ExpertBytes& eb) const noexcept {
+        if (use_qtip_v2 && (size_t)slot < h_qtip_slots.size()) {
+            return d_expert_pool + (static_cast<size_t>(h_qtip_slots[(size_t)slot].off_256) << 8);
+        }
         return d_expert_pool + (size_t)slot * vram_expert_bytes(eb);
     }
 
@@ -256,6 +297,9 @@ struct GpuCtx {
     sm86::mx::Work mx_work{};
     sm86::qtip::QtipWork qtip_work{};
     uint16_t* d_qtip_lut_bf16 = nullptr;
+    uint16_t* d_qtip_lut_q4_bf16 = nullptr;
+    QtipSlotDesc* d_slab_qtip_slots[2] = {};
+    QtipSlotDesc* h_slab_qtip_slots[2] = {};
     std::vector<void*> allocs;
 
     // Reusable scratch for FP8->BF16 dequant (sm_80+) OR Turing sm_75 BF16->FP16 TC prefill fallback
@@ -418,6 +462,7 @@ struct GpuCtx {
         free_host(h_w2_ptrs); free_host(h_s2_ptrs);
         free_host(h_task_tok); free_host(h_task_wt);
         free_host(h_groups);
+        free_host(h_slab_qtip_slots[0]); free_host(h_slab_qtip_slots[1]);
         if (wy_handle) { cublasDestroy(wy_handle); wy_handle=nullptr; }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }

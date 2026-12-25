@@ -393,6 +393,120 @@ public:
         return !cfg.blocks.empty();
     }
 
+    // Overlay trunk tensors from a compact GGUF v2/v3 override file onto an already-open GgufDir.
+    bool add_override_shard(const std::string& path, int& overridden_count, std::string& err) {
+        overridden_count = 0;
+        std::ifstream f(path, std::ios::binary);
+        if (!f) { err = "Cannot open trunk override GGUF: " + path; return false; }
+
+        char magic[4];
+        uint32_t ver = 0;
+        uint64_t n_tensors = 0, n_kv = 0;
+        f.read(magic, 4);
+        f.read(reinterpret_cast<char*>(&ver), 4);
+        f.read(reinterpret_cast<char*>(&n_tensors), 8);
+        f.read(reinterpret_cast<char*>(&n_kv), 8);
+        if (!f || std::memcmp(magic, "GGUF", 4) != 0 || ver < 2 || ver > 3) {
+            err = "Invalid trunk override GGUF header in " + path;
+            return false;
+        }
+
+        auto read_str = [&](std::string& s) -> bool {
+            uint64_t n = 0;
+            f.read(reinterpret_cast<char*>(&n), 8);
+            if (!f || n > (1ULL << 28)) return false;
+            s.resize((size_t)n);
+            if (n > 0) f.read(&s[0], (std::streamsize)n);
+            return (bool)f;
+        };
+        auto read_scalar_i64 = [&](uint32_t vt, int64_t& out) -> bool {
+            uint8_t u8; int8_t i8; uint16_t u16; int16_t i16;
+            uint32_t u32; int32_t i32; uint64_t u64; int64_t i64;
+            switch (vt) {
+                case 0: f.read((char*)&u8, 1); out = u8; return (bool)f;
+                case 1: f.read((char*)&i8, 1); out = i8; return (bool)f;
+                case 2: f.read((char*)&u16, 2); out = u16; return (bool)f;
+                case 3: f.read((char*)&i16, 2); out = i16; return (bool)f;
+                case 4: f.read((char*)&u32, 4); out = (int64_t)u32; return (bool)f;
+                case 5: f.read((char*)&i32, 4); out = i32; return (bool)f;
+                case 7: f.read((char*)&u8, 1); out = (u8 != 0) ? 1 : 0; return (bool)f;
+                case 10: f.read((char*)&u64, 8); out = (int64_t)u64; return (bool)f;
+                case 11: f.read((char*)&i64, 8); out = i64; return (bool)f;
+                default: return false;
+            }
+        };
+        auto skip_val = [&](auto& self, uint32_t vt) -> bool {
+            static const int sz[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
+            if (vt < 13 && sz[vt] > 0) { f.seekg(sz[vt], std::ios::cur); return (bool)f; }
+            if (vt == 8) { std::string tmp; return read_str(tmp); }
+            if (vt == 9) {
+                uint32_t et = 0; uint64_t cnt = 0;
+                f.read((char*)&et, 4); f.read((char*)&cnt, 8);
+                if (!f) return false;
+                if (et < 13 && sz[et] > 0) { f.seekg((std::streamoff)(cnt * sz[et]), std::ios::cur); return (bool)f; }
+                for (uint64_t i = 0; i < cnt; ++i) if (!self(self, et)) return false;
+                return true;
+            }
+            return false;
+        };
+
+        uint32_t alignment = 32;
+        for (uint64_t ki = 0; ki < n_kv; ++ki) {
+            std::string key;
+            uint32_t vt = 0;
+            if (!read_str(key) || !f.read((char*)&vt, 4)) { err = "Failed reading override GGUF KV"; return false; }
+            if (key == "general.alignment") {
+                int64_t v = 32; read_scalar_i64(vt, v); alignment = (uint32_t)v;
+            } else {
+                if (!skip_val(skip_val, vt)) { err = "Failed skipping override GGUF KV: " + key; return false; }
+            }
+        }
+
+        const int si = (int)shard_paths.size();
+        shard_paths.push_back(path);
+
+        std::vector<GgufTensorInfo> ovr_tensors((size_t)n_tensors);
+        std::vector<uint64_t> rel_offsets((size_t)n_tensors);
+        for (uint64_t ti = 0; ti < n_tensors; ++ti) {
+            auto& t = ovr_tensors[(size_t)ti];
+            if (!read_str(t.name)) { err = "Failed reading override tensor name"; return false; }
+            uint32_t nd = 0;
+            f.read((char*)&nd, 4);
+            t.dims.resize(nd);
+            for (uint32_t d = 0; d < nd; ++d) f.read((char*)&t.dims[d], 8);
+            uint32_t tt = 0;
+            f.read((char*)&tt, 4);
+            t.type = (GgmlType)tt;
+            f.read((char*)&rel_offsets[(size_t)ti], 8);
+            t.shard_idx = si;
+            size_t bs = type_block_size(t.type);
+            size_t bsz = type_byte_size(t.type);
+            if (bs == 0 || bsz == 0) {
+                err = "Unsupported GGML type " + std::to_string(tt) + " on override tensor " + t.name;
+                return false;
+            }
+            t.nbytes = ((uint64_t)t.num_elements() / bs) * bsz;
+        }
+        uint64_t cur_pos = (uint64_t)f.tellg();
+        uint64_t data_start = (cur_pos + alignment - 1) & ~uint64_t(alignment - 1);
+        for (uint64_t ti = 0; ti < n_tensors; ++ti) {
+            auto& t = ovr_tensors[(size_t)ti];
+            t.file_offset = data_start + rel_offsets[(size_t)ti];
+            auto it = tensors.find(t.name);
+            if (it == tensors.end()) {
+                err = "Trunk override tensor not found in base GGUF: " + t.name;
+                return false;
+            }
+            if (it->second.num_elements() != t.num_elements()) {
+                err = "Trunk override element count mismatch on " + t.name;
+                return false;
+            }
+            it->second = std::move(t);
+            ++overridden_count;
+        }
+        return true;
+    }
+
     bool has_tensor(const std::string& name) const {
         return tensors.find(name) != tensors.end();
     }

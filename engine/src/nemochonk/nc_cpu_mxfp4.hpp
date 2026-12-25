@@ -30,6 +30,8 @@ struct CpuExpertGroup {
     const float* qtip_lut    = nullptr;
     int qtip_L_bits          = 14;
     int qtip_cb              = 3;
+    int qtip_k_w1            = 3; // 2 (2.0bit) or 3 (3.0bit)
+    int qtip_k_w2            = 3; // 2 (2.0bit) or 3 (3.0bit)
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
@@ -70,10 +72,17 @@ void nc_mxfp4_rows_sparse_multi_avx2_impl(const uint8_t* packed_base, size_t pac
 void nc_qtip_had128_su_cpu(const float* src, const float* su, float* dst, int K) noexcept;
 void nc_qtip_gemv_scalar_ref(const uint32_t* W_trellis, const uint16_t* sv_fp16,
                              const float* x_rot, float* out,
-                             int R, int K, int L_bits, int codebook_id, const float* lut) noexcept;
+                             int R, int K, int L_bits, int codebook_id, const float* lut,
+                             int K_bits = 3) noexcept;
 void nc_qtip_gemv_avx2_4r(const uint32_t* W_trellis, const uint16_t* sv_fp16,
                           const float* x_rot, float* out,
                           int R, int K, int L_bits, const float* lut) noexcept;
+void nc_qtip_k2_hybq4_avx2_4r(const uint32_t* W_trellis, const uint16_t* sv_fp16,
+                              const float* const* x_ptrs, int cnt, float* out_row_major,
+                              int R, int K, int L_bits, const float* lut16) noexcept;
+void nc_qtip_k2_hybq8_avx2_4r(const uint32_t* W_trellis, const uint16_t* sv_fp16,
+                              const float* const* x_ptrs, int cnt, float* out_row_major,
+                              int R, int K, int L_bits, const float* lut256) noexcept;
 
 class CpuMxfp4Pool {
 public:

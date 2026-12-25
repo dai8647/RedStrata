@@ -1,12 +1,12 @@
 @echo off
 setlocal EnableDelayedExpansion
-set "LAB=%~dp0."
+set "LAB=C:\Users\dai86\Strata-nemochonk-lab"
 set "ROCM=%LAB%\.rocm-win\Lib\site-packages\_rocm_sdk_devel"
 set "ROCM_F=%ROCM:\=/%"
 set "BITCODE=%ROCM_F%/lib/llvm/amdgcn/bitcode"
 set "BUILD=%LAB%\build-hip-gfx1101"
 
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "C:\Program\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 set "HIP_PLATFORM=amd"
 set "HIP_PATH=%ROCM%"
 set "ROCM_PATH=%ROCM%"
@@ -27,4 +27,3 @@ cmake -G Ninja -S "%LAB%\engine\src\nemochonk" -B "%BUILD%" ^
 cmake --build "%BUILD%" --target strata-nemochonk nc_unit_test -j 6 || exit /b 1
 echo BUILD_SUCCESS
 endlocal
-

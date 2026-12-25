@@ -361,19 +361,36 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             }
 #endif
             if (grp.fmt == ExpertFmt::QTIP3) {
-                const uint32_t* w1_row = reinterpret_cast<const uint32_t*>(grp.w1_packed) + (size_t)r0 * (size_t)(H / 256 * 24);
+                const int kw1 = grp.qtip_k_w1;
+                const size_t w1_wpr = (size_t)(H / 256) * (size_t)(kw1 == 2 ? 16 : 24);
+                const uint32_t* w1_row = reinterpret_cast<const uint32_t*>(grp.w1_packed) + (size_t)r0 * w1_wpr;
                 const uint16_t* sv1_row = reinterpret_cast<const uint16_t*>(grp.w1_scale) + r0;
                 const int nrows = r1 - r0;
-                std::vector<float> tmp_out((size_t)nrows);
-                for (int m = 0; m < cnt; ++m) {
-                    const float* xr = qtip_x_rot_.data() + static_cast<size_t>(grp.token_idx[m]) * H;
-                    if (use_avx2_ && grp.qtip_cb == 3) {
-                        nc_qtip_gemv_avx2_4r(w1_row, sv1_row, xr, tmp_out.data(), nrows, H, grp.qtip_L_bits, grp.qtip_lut);
+                if (kw1 == 2 && use_avx2_ && (grp.qtip_cb == 5 || grp.qtip_cb == 3)) {
+                    const float* x_ptrs[8];
+                    for (int m = 0; m < cnt; ++m) x_ptrs[m] = qtip_x_rot_.data() + static_cast<size_t>(grp.token_idx[m]) * H;
+                    std::vector<float> tmp_rm((size_t)nrows * (size_t)cnt);
+                    if (grp.qtip_cb == 5) {
+                        nc_qtip_k2_hybq4_avx2_4r(w1_row, sv1_row, x_ptrs, cnt, tmp_rm.data(), nrows, H, grp.qtip_L_bits, grp.qtip_lut);
                     } else {
-                        nc_qtip_gemv_scalar_ref(w1_row, sv1_row, xr, tmp_out.data(), nrows, H, grp.qtip_L_bits, grp.qtip_cb, grp.qtip_lut);
+                        nc_qtip_k2_hybq8_avx2_4r(w1_row, sv1_row, x_ptrs, cnt, tmp_rm.data(), nrows, H, grp.qtip_L_bits, grp.qtip_lut);
                     }
-                    float* dst = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
-                    for (int j = 0; j < nrows; ++j) dst[j] = clamped_relu2_scalar(tmp_out[(size_t)j], cur_clamp_);
+                    for (int m = 0; m < cnt; ++m) {
+                        float* dst = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
+                        for (int j = 0; j < nrows; ++j) dst[j] = clamped_relu2_scalar(tmp_rm[(size_t)j * cnt + m], cur_clamp_);
+                    }
+                } else {
+                    std::vector<float> tmp_out((size_t)nrows);
+                    for (int m = 0; m < cnt; ++m) {
+                        const float* xr = qtip_x_rot_.data() + static_cast<size_t>(grp.token_idx[m]) * H;
+                        if (kw1 == 3 && use_avx2_ && grp.qtip_cb == 3) {
+                            nc_qtip_gemv_avx2_4r(w1_row, sv1_row, xr, tmp_out.data(), nrows, H, grp.qtip_L_bits, grp.qtip_lut);
+                        } else {
+                            nc_qtip_gemv_scalar_ref(w1_row, sv1_row, xr, tmp_out.data(), nrows, H, grp.qtip_L_bits, grp.qtip_cb, grp.qtip_lut, kw1);
+                        }
+                        float* dst = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
+                        for (int j = 0; j < nrows; ++j) dst[j] = clamped_relu2_scalar(tmp_out[(size_t)j], cur_clamp_);
+                    }
                 }
                 continue;
             }
@@ -527,7 +544,9 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             }
 #endif
             if (grp.fmt == ExpertFmt::QTIP3) {
-                const uint32_t* w2_row = reinterpret_cast<const uint32_t*>(grp.w2_packed) + (size_t)r0 * (size_t)(I / 256 * 24);
+                const int kw2 = grp.qtip_k_w2;
+                const size_t w2_wpr = (size_t)(I / 256) * (size_t)(kw2 == 2 ? 16 : 24);
+                const uint32_t* w2_row = reinterpret_cast<const uint32_t*>(grp.w2_packed) + (size_t)r0 * w2_wpr;
                 const uint16_t* sv2_row = reinterpret_cast<const uint16_t*>(grp.w2_scale) + r0;
                 const int nrows = r1 - r0;
                 if (rot_tmp.size() < static_cast<size_t>(cnt) * static_cast<size_t>(I)) {
@@ -540,18 +559,35 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     }
                     cached_sk_grp = g_i;
                 }
-                std::vector<float> tmp_out((size_t)nrows);
-                for (int m = 0; m < cnt; ++m) {
-                    const float* ar = rot_tmp.data() + static_cast<size_t>(m) * I;
-                    if (use_avx2_ && grp.qtip_cb == 3) {
-                        nc_qtip_gemv_avx2_4r(w2_row, sv2_row, ar, tmp_out.data(), nrows, I, grp.qtip_L_bits, grp.qtip_lut);
+                if (kw2 == 2 && use_avx2_ && (grp.qtip_cb == 5 || grp.qtip_cb == 3)) {
+                    const float* x_ptrs[8];
+                    for (int m = 0; m < cnt; ++m) x_ptrs[m] = rot_tmp.data() + static_cast<size_t>(m) * I;
+                    std::vector<float> tmp_rm((size_t)nrows * (size_t)cnt);
+                    if (grp.qtip_cb == 5) {
+                        nc_qtip_k2_hybq4_avx2_4r(w2_row, sv2_row, x_ptrs, cnt, tmp_rm.data(), nrows, I, grp.qtip_L_bits, grp.qtip_lut);
                     } else {
-                        nc_qtip_gemv_scalar_ref(w2_row, sv2_row, ar, tmp_out.data(), nrows, I, grp.qtip_L_bits, grp.qtip_cb, grp.qtip_lut);
+                        nc_qtip_k2_hybq8_avx2_4r(w2_row, sv2_row, x_ptrs, cnt, tmp_rm.data(), nrows, I, grp.qtip_L_bits, grp.qtip_lut);
                     }
-                    float* dst = stable_ ? (partial_.data() + static_cast<size_t>(ioff + m) * H)
-                                         : (my_out + static_cast<size_t>(grp.token_idx[m]) * H);
-                    const float wt = grp.weight[m];
-                    for (int j = 0; j < nrows; ++j) dst[r0 + j] += tmp_out[(size_t)j] * wt;
+                    for (int m = 0; m < cnt; ++m) {
+                        float* dst = stable_ ? (partial_.data() + static_cast<size_t>(ioff + m) * H)
+                                             : (my_out + static_cast<size_t>(grp.token_idx[m]) * H);
+                        const float wt = grp.weight[m];
+                        for (int j = 0; j < nrows; ++j) dst[r0 + j] += tmp_rm[(size_t)j * cnt + m] * wt;
+                    }
+                } else {
+                    std::vector<float> tmp_out((size_t)nrows);
+                    for (int m = 0; m < cnt; ++m) {
+                        const float* ar = rot_tmp.data() + static_cast<size_t>(m) * I;
+                        if (kw2 == 3 && use_avx2_ && grp.qtip_cb == 3) {
+                            nc_qtip_gemv_avx2_4r(w2_row, sv2_row, ar, tmp_out.data(), nrows, I, grp.qtip_L_bits, grp.qtip_lut);
+                        } else {
+                            nc_qtip_gemv_scalar_ref(w2_row, sv2_row, ar, tmp_out.data(), nrows, I, grp.qtip_L_bits, grp.qtip_cb, grp.qtip_lut, kw2);
+                        }
+                        float* dst = stable_ ? (partial_.data() + static_cast<size_t>(ioff + m) * H)
+                                             : (my_out + static_cast<size_t>(grp.token_idx[m]) * H);
+                        const float wt = grp.weight[m];
+                        for (int j = 0; j < nrows; ++j) dst[r0 + j] += tmp_out[(size_t)j] * wt;
+                    }
                 }
                 continue;
             }

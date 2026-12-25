@@ -20,6 +20,7 @@ struct Policy {
     std::array<uint64_t,512> last{};
     uint64_t rows = 0;
     int spare = -1, pending = -1;
+    int pinned_slots = 0; // slots [0 .. pinned_slots-1] are never evicted (QTIP v2 Tier-1 3.0bit)
 
     void observe(const int* ids, int n, int tokens, bool prefill) {
         if (prefill) {
@@ -54,8 +55,8 @@ struct Policy {
 
     int victim(const std::vector<int>& slots, int cand) const {
         int old=-1;
-        for (auto it=slots.rbegin();it!=slots.rend();++it) {
-            int e=*it;
+        for (int s = (int)slots.size() - 1; s >= pinned_slots; --s) {
+            int e = slots[(size_t)s];
             if (e<0 || last[e]==rows) continue;
             if (old<0 || heat[e]<heat[old] || (heat[e]==heat[old] && last[e]<last[old]))
                 old=e;

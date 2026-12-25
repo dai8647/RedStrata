@@ -501,6 +501,188 @@ static __global__ void __launch_bounds__(256) k_qtip_bf16w(
 #endif
 }
 
+// QTIP v2 per-slot Bucketed Grouped BF16 WMMA Kernel (supports mixed K=2/3 & HYB_Q8/HYB_Q4 in one launch!)
+template <bool Down, int NT_M, int L_bits>
+static __global__ void __launch_bounds__(256) k_qtip_v2_bf16w(
+    sm86::qtip::QtipPool pool,
+    const int* __restrict__ wl_slot,
+    const int* __restrict__ wl_s,
+    const int* __restrict__ wl_c,
+    const int* __restrict__ batch_tok,
+    const float* __restrict__ batch_wt,
+    const B* __restrict__ x_rot,
+    B* __restrict__ inter_out,
+    float* __restrict__ partial_out,
+    int I, float clamp) {
+#if defined(NC_HIP_HAVE_GFX11_WMMA)
+    constexpr int GM = 16 * NT_M;
+    constexpr int N_HALVES = (NT_M >= 8) ? 2 : 1;
+    constexpr int KT_TILE = 256 / N_HALVES;
+    constexpr int ROW_BYTES = KT_TILE * 2;
+    constexpr int U4_PER_ROW = ROW_BYTES / 16;
+    constexpr int SEGS_PER_HALF = 8 / N_HALVES;
+    constexpr uint32_t mask = (1u << L_bits) - 1u;
+
+    __shared__ uint16_t s_lut[256];
+    alignas(16) __shared__ uint8_t xs_bytes[GM * ROW_BYTES];
+
+    const int tid = threadIdx.x;
+    const int it = blockIdx.y;
+    const int slot = wl_slot[it];
+    const int s0 = wl_s[it];
+    const int cnt = wl_c[it];
+
+    const QtipSlotDesc sd = pool.d_slots[slot];
+    const int k_bits = Down ? (int)sd.k_w2 : (int)sd.k_w1;
+    const uint32_t q4_shift = (sd.cb == 5) ? 4u : 0u;
+    if (sd.cb == 5) {
+        if (tid < 16) s_lut[tid] = pool.d_lut_q4_bf16[tid];
+    } else {
+        s_lut[tid] = pool.d_lut_bf16[tid];
+    }
+
+    const int K = Down ? I : 768;
+    const int n_blocks_256 = K >> 8;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n = lane & 15;
+    const int hh = lane >> 4;
+    const int r0 = blockIdx.x * 128 + warp * 16;
+    const int row = r0 + n;
+
+    const uint8_t* base = pool.data + (static_cast<size_t>(sd.off_256) << 8);
+    const size_t w1_bytes = (size_t)I * ((size_t)768 * sd.k_w1 / 8u);
+    const size_t off_w1_sv = w1_bytes;
+    const size_t off_w2    = off_w1_sv + (size_t)I * 2u;
+    const size_t off_w2_sv = off_w2 + 768u * ((size_t)I * sd.k_w2 / 8u);
+
+    const int words_per_blk = (k_bits == 2) ? 16 : 24;
+    const uint32_t* W_row = reinterpret_cast<const uint32_t*>(base + (Down ? off_w2 : 0))
+                          + (size_t)row * (size_t)(n_blocks_256 * words_per_blk);
+    const __half* sv_ptr = reinterpret_cast<const __half*>(base + (Down ? off_w2_sv : off_w1_sv));
+    const float sv = __half2float(sv_ptr[row]);
+
+    wmma_f8 facc[NT_M];
+    #pragma unroll
+    for (int mi = 0; mi < NT_M; ++mi) facc[mi] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    #pragma unroll 1
+    for (int kt = 0; kt < n_blocks_256; ++kt) {
+        const uint32_t* bp = W_row + kt * words_per_blk;
+        uint32_t state = 0u;
+        #pragma unroll
+        for (int half = 0; half < N_HALVES; ++half) {
+            __syncthreads();
+            const int k_base = kt * 256 + half * KT_TILE;
+            for (int idx = tid; idx < GM * U4_PER_ROW; idx += 256) {
+                const int q = idx / U4_PER_ROW;
+                const int c16 = idx & (U4_PER_ROW - 1);
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (q < cnt) {
+                    const int src_row = Down ? (s0 + q) : batch_tok[s0 + q];
+                    v = *reinterpret_cast<const uint4*>(x_rot + (size_t)src_row * K + k_base + c16 * 8);
+                }
+                *reinterpret_cast<uint4*>(xs_bytes + q * ROW_BYTES + ((c16 ^ (q & 7)) << 4)) = v;
+            }
+            __syncthreads();
+
+            const int seg_beg = half * SEGS_PER_HALF;
+            const int seg_end = seg_beg + SEGS_PER_HALF;
+            if (k_bits == 2) {
+                constexpr int shift_e2 = L_bits - 2;
+                #pragma unroll 1
+                for (int seg = seg_beg; seg < seg_end; ++seg) {
+                    const uint32_t w0 = bp[seg * 2 + 0];
+                    const uint32_t w1 = bp[seg * 2 + 1];
+                    #pragma unroll 2
+                    for (int h = 0; h < 2; ++h) {
+                        uint32_t cur = (h == 0) ? w0 : w1;
+                        uint32_t bw[8];
+                        #pragma unroll
+                        for (int pi = 0; pi < 8; ++pi) {
+                            const uint32_t e0 = cur & 3u;
+                            const uint32_t s0_st = (state | (e0 << shift_e2)) & mask;
+                            state = s0_st >> 2;
+                            const uint32_t e1 = (cur >> 2) & 3u;
+                            const uint32_t s1_st = (state | (e1 << shift_e2)) & mask;
+                            state = s1_st >> 2;
+                            cur >>= 4;
+                            const uint32_t i0 = sm86::qtip::qtip_hash_top8_u24(s0_st) >> q4_shift;
+                            const uint32_t i1 = sm86::qtip::qtip_hash_top8_u24(s1_st) >> q4_shift;
+                            bw[pi] = static_cast<uint32_t>(s_lut[i0]) | (static_cast<uint32_t>(s_lut[i1]) << 16);
+                        }
+                        wmma_bf16_16 b_frag;
+                        __builtin_memcpy(&b_frag, bw, 32);
+                        const int lk = (seg - seg_beg) * 32 + h * 16;
+                        #pragma unroll
+                        for (int mi = 0; mi < NT_M; ++mi) {
+                            const wmma_bf16_16 a_frag = load_a_bf16_swz(xs_bytes, mi * 16 + n, lk, ROW_BYTES);
+                            facc[mi] = gfx11_wmma_bf16(a_frag, b_frag, facc[mi]);
+                        }
+                    }
+                }
+            } else {
+                constexpr int shift_e3 = L_bits - 3;
+                #pragma unroll 1
+                for (int seg = seg_beg; seg < seg_end; ++seg) {
+                    const uint32_t w0 = bp[seg * 3 + 0];
+                    const uint32_t w1 = bp[seg * 3 + 1];
+                    const uint32_t w2 = bp[seg * 3 + 2];
+                    const uint64_t bits_lo = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
+                    const uint64_t bits_hi = (static_cast<uint64_t>(w1) >> 16) | (static_cast<uint64_t>(w2) << 16);
+                    #pragma unroll 2
+                    for (int h = 0; h < 2; ++h) {
+                        uint64_t cur = (h == 0) ? bits_lo : bits_hi;
+                        uint32_t bw[8];
+                        #pragma unroll
+                        for (int pi = 0; pi < 8; ++pi) {
+                            const uint32_t e0 = static_cast<uint32_t>(cur) & 7u;
+                            const uint32_t s0_st = (state | (e0 << shift_e3)) & mask;
+                            state = s0_st >> 3;
+                            const uint32_t e1 = static_cast<uint32_t>(cur >> 3) & 7u;
+                            const uint32_t s1_st = (state | (e1 << shift_e3)) & mask;
+                            state = s1_st >> 3;
+                            cur >>= 6;
+                            const uint32_t i0 = sm86::qtip::qtip_hash_top8_u24(s0_st) >> q4_shift;
+                            const uint32_t i1 = sm86::qtip::qtip_hash_top8_u24(s1_st) >> q4_shift;
+                            bw[pi] = static_cast<uint32_t>(s_lut[i0]) | (static_cast<uint32_t>(s_lut[i1]) << 16);
+                        }
+                        wmma_bf16_16 b_frag;
+                        __builtin_memcpy(&b_frag, bw, 32);
+                        const int lk = (seg - seg_beg) * 32 + h * 16;
+                        #pragma unroll
+                        for (int mi = 0; mi < NT_M; ++mi) {
+                            const wmma_bf16_16 a_frag = load_a_bf16_swz(xs_bytes, mi * 16 + n, lk, ROW_BYTES);
+                            facc[mi] = gfx11_wmma_bf16(a_frag, b_frag, facc[mi]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < NT_M; ++mi) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = mi * 16 + 2 * i + hh;
+            if (m < cnt) {
+                const float val = facc[mi][i] * sv;
+                if constexpr (Down) {
+                    partial_out[(size_t)(s0 + m) * 768 + row] = val * batch_wt[s0 + m];
+                } else {
+                    inter_out[(size_t)(s0 + m) * I + row] = sm86::mx::act(val, clamp);
+                }
+            }
+        }
+    }
+#else
+    (void)pool; (void)wl_slot; (void)wl_s; (void)wl_c; (void)batch_tok;
+    (void)batch_wt; (void)x_rot; (void)inter_out; (void)partial_out; (void)I; (void)clamp;
+#endif
+}
+
 // ============================================================================
 // 3. Deterministic CSR Token Scatter-Add (zero atomicAdd, bit-reproducible!)
 //    Grid: (768 / 128 = 6, n_active_toks), Block: 128
@@ -806,7 +988,40 @@ inline bool launch_qtip3_batch_wmma_impl(
     return true;
 }
 
-// Execute one QTIP3 batch via Wave32 BF16 WMMA (caller pre-rotates d_latent_in -> d_latent_rot ONCE per layer!)
+template <int L_bits>
+inline bool launch_qtip_v2_batch_wmma_impl(
+    const sm86::qtip::QtipPool& pool,
+    const B* d_latent_rot,
+    float* d_accum,
+    const BatchWorklist& wl,
+    DeviceWorkBuf& db,
+    int I, float clamp,
+    cudaStream_t stream) {
+    if (wl.np <= 0) return true;
+    if (wl.np > db.max_pairs || !db.d_inter || !db.d_partial) return false;
+    UploadedWork uw;
+    if (!upload_worklist(wl, db, stream, uw)) return false;
+
+    const int gx1 = I / 128;
+    if (wl.n0 > 0) k_qtip_v2_bf16w<false, 1, L_bits><<<dim3(gx1, wl.n0), 256, 0, stream>>>(pool, uw.wl_slot[0], uw.wl_s[0], uw.wl_c[0], uw.batch_tok, uw.batch_wt, d_latent_rot, db.d_inter, db.d_partial, I, clamp);
+    if (wl.n1 > 0) k_qtip_v2_bf16w<false, 2, L_bits><<<dim3(gx1, wl.n1), 256, 0, stream>>>(pool, uw.wl_slot[1], uw.wl_s[1], uw.wl_c[1], uw.batch_tok, uw.batch_wt, d_latent_rot, db.d_inter, db.d_partial, I, clamp);
+    if (wl.n2 > 0) k_qtip_v2_bf16w<false, 4, L_bits><<<dim3(gx1, wl.n2), 256, 0, stream>>>(pool, uw.wl_slot[2], uw.wl_s[2], uw.wl_c[2], uw.batch_tok, uw.batch_wt, d_latent_rot, db.d_inter, db.d_partial, I, clamp);
+    if (wl.n3 > 0) k_qtip_v2_bf16w<false, 8, L_bits><<<dim3(gx1, wl.n3), 256, 0, stream>>>(pool, uw.wl_slot[3], uw.wl_s[3], uw.wl_c[3], uw.batch_tok, uw.batch_wt, d_latent_rot, db.d_inter, db.d_partial, I, clamp);
+
+    sm86::qtip::k_had128_su_bf16<<<wl.np * (I / 128), 32, 0, stream>>>(db.d_inter, pool.d_su_w2, db.d_inter, I);
+
+    const int gx2 = 768 / 128;
+    if (wl.n0 > 0) k_qtip_v2_bf16w<true, 1, L_bits><<<dim3(gx2, wl.n0), 256, 0, stream>>>(pool, uw.wl_slot[0], uw.wl_s[0], uw.wl_c[0], uw.batch_tok, uw.batch_wt, db.d_inter, db.d_inter, db.d_partial, I, clamp);
+    if (wl.n1 > 0) k_qtip_v2_bf16w<true, 2, L_bits><<<dim3(gx2, wl.n1), 256, 0, stream>>>(pool, uw.wl_slot[1], uw.wl_s[1], uw.wl_c[1], uw.batch_tok, uw.batch_wt, db.d_inter, db.d_inter, db.d_partial, I, clamp);
+    if (wl.n2 > 0) k_qtip_v2_bf16w<true, 4, L_bits><<<dim3(gx2, wl.n2), 256, 0, stream>>>(pool, uw.wl_slot[2], uw.wl_s[2], uw.wl_c[2], uw.batch_tok, uw.batch_wt, db.d_inter, db.d_inter, db.d_partial, I, clamp);
+    if (wl.n3 > 0) k_qtip_v2_bf16w<true, 8, L_bits><<<dim3(gx2, wl.n3), 256, 0, stream>>>(pool, uw.wl_slot[3], uw.wl_s[3], uw.wl_c[3], uw.batch_tok, uw.batch_wt, db.d_inter, db.d_inter, db.d_partial, I, clamp);
+
+    k_csr_scatter_add<<<dim3(6, wl.n_active_toks), 128, 0, stream>>>(
+        db.d_partial, uw.active_toks, uw.tok_off, uw.tok_pairs, d_accum, wl.n_active_toks);
+    return true;
+}
+
+// Execute one QTIP3/v2 batch via Wave32 BF16 WMMA (caller pre-rotates d_latent_in -> d_latent_rot ONCE per layer!)
 inline bool launch_qtip3_batch_wmma(
     const sm86::qtip::QtipPool& pool,
     const B* d_latent_rot,
@@ -815,6 +1030,11 @@ inline bool launch_qtip3_batch_wmma(
     DeviceWorkBuf& db,
     int I, float clamp,
     cudaStream_t stream) {
+    if (pool.d_slots != nullptr) {
+        return (pool.L_bits == 16)
+            ? launch_qtip_v2_batch_wmma_impl<16>(pool, d_latent_rot, d_accum, wl, db, I, clamp, stream)
+            : launch_qtip_v2_batch_wmma_impl<14>(pool, d_latent_rot, d_accum, wl, db, I, clamp, stream);
+    }
     if (pool.codebook_id == 1) {
         return (pool.L_bits == 16)
             ? launch_qtip3_batch_wmma_impl<1, 16>(pool, d_latent_rot, d_accum, wl, db, I, clamp, stream)

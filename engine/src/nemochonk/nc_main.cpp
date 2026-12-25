@@ -6,6 +6,7 @@
 #include "nc_tekken.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <charconv>
 #include <cmath>
@@ -200,6 +201,7 @@ void print_usage() {
         "  --quest-pages 0|1      Phase 3 Quest 64-tok page-pruned DSA indexer for >8K long context (default: 0)\n"
         "  --expert-quant MODE    Phase 4 MoE expert format: mxfp4 (default), qtip3_vram_mxfp4_ram (Hybrid), qtip3\n"
         "  --qtip-sidecar FILE    Path to .ncqtip (NCQTIP01) sidecar file for --expert-quant\n"
+        "  --trunk-override FILE  Optional compact GGUF overriding matching trunk tensors (GGUF base only)\n"
         "  --prefix-cache-slots N Host-RAM hybrid prefix cache slots in --serve (default: 6, 0=off)\n"
         "  --prefix-cache-max-mb M Host-RAM hybrid prefix cache budget in MiB (default: 2048)\n"
         "  --eval-ppl FILE        Compute teacher-forced NLL/PPL on raw text file\n"
@@ -345,6 +347,7 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
             float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
             int top_k = 0;
             bool emit_text = false;
+            bool has_seed = false;
             uint64_t seed = 42;
             std::string tok_csv;
             std::string tok;
@@ -355,12 +358,30 @@ int run_serve(NcEngine& eng, const TekkenTokenizer& tok_eng, const NcEngineOpts&
                     else if (tok.rfind("top_p=", 0) == 0) top_p = std::stof(tok.substr(6));
                     else if (tok.rfind("min_p=", 0) == 0) min_p = std::stof(tok.substr(6));
                     else if (tok.rfind("top_k=", 0) == 0) top_k = std::stoi(tok.substr(6));
-                    else if (tok.rfind("seed=", 0) == 0) seed = std::stoull(tok.substr(5));
+                    else if (tok.rfind("seed=", 0) == 0) { seed = std::stoull(tok.substr(5)); has_seed = true; }
                     else if (tok.rfind("text=", 0) == 0) emit_text = (tok.substr(5) != "0");
                     else tok_csv = tok;
                 }
             } catch (const std::exception&) {
                 bad_param = true;
+            }
+            if (!has_seed) {
+                static std::atomic<uint64_t> s_seed_seq{0};
+                uint64_t x = 0;
+                try {
+                    std::random_device rd;
+                    x = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+                } catch (...) {
+                    x = 0x9e3779b97f4a7c15ULL;
+                }
+                const uint64_t t_ns = static_cast<uint64_t>(
+                    std::chrono::steady_clock::now().time_since_epoch().count());
+                const uint64_t seq = s_seed_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+                x ^= t_ns ^ (seq * 0x9e3779b97f4a7c15ULL);
+                x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+                x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+                x ^= x >> 31;
+                seed = x;
             }
             if (bad_param) {
                 std::printf("ERR invalid_param\n");
@@ -649,6 +670,7 @@ int main(int argc, char** argv) {
         else if (a == "--quest-pages") opts.quest_pages = (std::atoi(nx().c_str()) != 0);
         else if (a == "--expert-quant") opts.expert_quant = nx();
         else if (a == "--qtip-sidecar") opts.qtip_sidecar = nx();
+        else if (a == "--trunk-override") opts.trunk_override = nx();
         else if (a == "--prefix-cache-slots") opts.prefix_cache_slots = std::atoi(nx().c_str());
         else if (a == "--prefix-cache-max-mb") opts.prefix_cache_max_mb = std::atoi(nx().c_str());
         else if (a == "--eval-ppl") eval_ppl_file = nx();

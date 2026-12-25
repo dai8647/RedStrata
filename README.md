@@ -254,3 +254,32 @@ Breakthrough prefill and long-context decode acceleration for `strata-nemochonk`
 | Cold 57K Long Prompt (`cached=0`) | 57,044 / 0 | 57,044 tok | 52.95 s | **1,077.2 tok/s** | **51.83 tok/s** |
 | Cold 63.5K Long Prompt (`cached=0`) | 63,545 / 0 | 63,545 tok | 58.25 s | **1,090.9 tok/s** | **52.09 tok/s** |
 | Warm Prefix-Cached Turn (25.8K ctx) | 25,853 / 25,335 | 518 tok | 1.59 s | — | **69.77 tok/s** |
+
+
+### Phase 9: QTIP v2 3-Tier Mixed Precision (`2.0/3.0bit`, `NCQTIP02`) + RDNA3 `u24` / `v_bfe_u32` Kernels (`57.55 tok/s` Warm / `55.55 tok/s` Cold) (2026-12-25)
+
+Pushes **NemoChonk-Nano-95B-A7B-Heretic** solidly past **50+ tok/s** across cold, warm, code, and tool-calling workloads on a single **RX 7800 XT 16 GB (`gfx1101`) + Ryzen 5 5500 (6C/12T AVX2) + 96 GiB DDR4-2666** while keeping `--dense-quant q6all`, `--vram-reserve-gb 3.0`, `--quest-pages 0`, and zero `hipGraph`:
+
+- **`.ncqtip` v2 (`NCQTIP02`) 3-Tier Mixed Precision (`23.97 GiB` total sidecar vs `32.76 GiB` QTIP3 / `46.22 GiB` MXFP4)**:
+  - Protected sensitive layers (`blk.3, 4, 37, 40`): 100% `K=3` (`3.0bit`, `HYB_Q8`).
+  - Other 25 MoE layers: **Tier-1 Top-32 prior** pinned in VRAM at `K=3 HYB_Q8` (protected from LRU eviction, and skipped from MXFP4 host RAM `-2.49 GiB`), **Tier-2 ranks 32..159** at `K=2` (`2.0bit`, `1.509 MiB/exp`) `HYB_Q8`, **Tier-3 ranks 160..511** at `K=2 HYB_Q4` (16-entry LUT).
+  - Expands VRAM resident experts by **+49.1%** over QTIP3 (`110 -> 164/512` slots/MoE @ 8K ctx, `4,848/14,848` experts in `8.32 GiB` VRAM; `153/512` @ 70K ctx).
+  - Preserves 100% backward compatibility with `NCQTIP01` (`--expert-quant qtip3_vram_mxfp4_ram`) for instant rollback.
+- **Bit-Exact RDNA3 `gfx1101` Kernel Optimizations (`nc_qtip_sm86.cuh`, zero spills, `cos_hot=0.999995`)**:
+  - **Full-rate `v_mad_u32_u24` hash split (`qtip_hash_top8_u24`)**: bit-exact modular split of `0x9E48F9B1` eliminating quarter-rate 32-bit `v_mul_lo_u32` (`hot_ms` **-37.0%**, zero re-encoding).
+  - **Sliding-window `v_bfe_u32` trellis extraction + `uint2` + `__shfl_up_sync` + `s_lut` Q4 broadcast + `t.n==1` uniform fast path**: eliminates serial trellis shift chains and `q4_shift` from the inner loop (`-31%` ISA ops/weight, `hot_ms` further **-14.4%**).
+- **Verification**: `nc_unit_test.exe` **40/40 PASS** (`QTIP v2 Mixed HIP Wave32 + WMMA: cos_hot=0.999995, cos_wmma=0.999995, max_abs=1.0056e-03`, `CPU AVX2 vpermps Q4 err=4.77e-06`).
+
+| Workload (`q6all` 95B-Heretic, `--vram-reserve-gb 3.0`, `--quest-pages 0`) | QTIP3 Hybrid (`110/512`) | **QTIP v2 C1 (`164/512` @ 8K / `153/512` @ 70K)** | Gain / Quality Gate |
+|---|---:|---:|---|
+| VRAM Resident Experts (`--draft-slots 256`, 8K ctx) | `3,336 / 14,848` (`7.36 GiB`) | **`4,848 / 14,848` (`8.32 GiB`)** | **+49.1% trunk slots**, `free=3.01 GiB` |
+| Sidecar Size / Host MXFP4 RAM | `32.76 GiB` / `46.22 GiB` | **`23.97 GiB` / `43.73 GiB`** | **-8.79 GiB sidecar / -2.49 GiB RAM** |
+| `--bench --pp 512 --tg 256` Cold (Rep 1) | — | **`pp 293.00` / `tg 55.55 tok/s`** | Hit `74.2%`, MTP `2.35 tok/step` |
+| `--bench --pp 512 --tg 256` Warm (Rep 2) | `pp 267.7` / `tg 39.59 tok/s` | **`pp 373.19` / `tg 57.55 tok/s`** | **PP +39.4% / TG +45.4%** (Hit `81.5%`) |
+| Deterministic (`specter=0, apto=0, temp=0, 256T`) | `39.06 tok/s` (`62.0%` hit) | **`45.37 tok/s` (`86.3%` hit)** | **+16.2%** (`+24.3 pt` hit) |
+| CODE 512T (`temp=0`, `specter=1, apto=1`) | `33.88 tok/s` (`79.8%` hit) | **`50.32 tok/s` (`85.1%` hit)** | **+48.5%**, `max_line_repeat=1` (0 loops) |
+| Held-out 29L PPL & KL (313 JA+EN+Code tok vs MXFP4 `5.1818`) | `KL=0.01050` | **`PPL=5.2887 (+2.06%)`**, **`KL=0.03306`** | **PASS** (`dPPL <= +3.0%`, `top1=93.3%`) |
+| HTTP JA 512T (`T=0.7`, 70K ctx) | — | **`45.87 tok/s`**, `loop=False` | **PASS** (0 repetition loops) |
+| HTTP 10-Case Tekken v15 OpenAI Tool-Calling | `10/10` | **`10/10 PASS`**, `JSON err=0`, **`52.2 tok/s`** | **PASS** |
+| HTTP 20K / 65K Long-Context NIAH (`--quest-pages 0`) | — | **`20K: PASS (49.19 tok/s)` / `65K: PASS (43.00 tok/s)`** | **100% Needle Recall** |
+
