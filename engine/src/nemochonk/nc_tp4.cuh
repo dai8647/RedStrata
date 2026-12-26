@@ -65,9 +65,9 @@ struct Workspace {
     int dev=-1;
     ~Workspace(){
         if(dev<0)return;
-        cudaSetDevice(dev);
-        for(auto x:exec)if(x)cudaGraphExecDestroy(x);
-        if(input)cudaFreeHost(input);
+        (void)cudaSetDevice(dev);
+        for(auto x:exec)if(x)(void)cudaGraphExecDestroy(x);
+        if(input)(void)cudaFreeHost(input);
     }
 };
 } // namespace tp
@@ -183,11 +183,11 @@ struct NcEngine::Tp {
         if(measure&&launches)std::fprintf(stderr,"[launch] count=%u mean_us=%.4f cpus=%d,%d,%d,%d\n",
             launches,skew/launches,lanes[0].core,lanes[1].core,lanes[2].core,lanes[3].core);
         for(auto& w:work)if(w.dev>=0){
-            cudaSetDevice(w.dev);
-            cudaStreamSynchronize(ranks[w.l.rank].impl_->gpus[0].stream);
+            (void)cudaSetDevice(w.dev);
+            (void)cudaStreamSynchronize(ranks[w.l.rank].impl_->gpus[0].stream);
         }
-        if(host)cudaFreeHost(host);
-        if(bells)cudaFreeHost(bells);
+        if(host)(void)cudaFreeHost(host);
+        if(bells)(void)cudaFreeHost(bells);
     }
     template<class F> bool parallel(F fn,std::string& err){
         std::thread threads[4];
@@ -529,7 +529,7 @@ struct NcEngine::Tp {
                 cudaGraph_t cg=nullptr;
                 NC_CUDA_CHECK(cudaStreamEndCapture(s,&cg));
                 auto status=cudaGraphInstantiate(&w.exec[slot],cg,nullptr,nullptr,0);
-                cudaGraphDestroy(cg);
+                (void)cudaGraphDestroy(cg);
                 NC_CUDA_CHECK(status);
                 return true;
             },err))return false;
@@ -576,7 +576,7 @@ struct NcEngine::Tp {
                 cudaGraph_t cg=nullptr;
                 NC_CUDA_CHECK(cudaStreamEndCapture(s,&cg));
                 auto status=cudaGraphInstantiate(&w.exec[slot],cg,nullptr,nullptr,0);
-                cudaGraphDestroy(cg);
+                (void)cudaGraphDestroy(cg);
                 NC_CUDA_CHECK(status);
             }else{
                 pass.prefill_rows=std::min(count,o.max_chunk);

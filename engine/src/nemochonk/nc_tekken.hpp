@@ -425,6 +425,21 @@ struct TekkenTokenizer {
                     bpe_encode_piece(text.substr(start, i - start), out);
                     continue;
                 }
+                if (cls == 4 && text[i] == ' ' && ncls == 5) {
+                    // Tekken v15 (tekken-num3): ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+                    // Keep a single leading space attached to operators/punctuation
+                    // (e.g. " *", " ==", " ->", " #") so BPE uses the trained vocab token
+                    // instead of emitting a stray standalone space token.
+                    i += clen;
+                    while (i < n) {
+                        size_t tlen = 0;
+                        if (next_utf8_class(text, i, tlen) != 5) break;
+                        i += tlen;
+                    }
+                    while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
+                    bpe_encode_piece(text.substr(start, i - start), out);
+                    continue;
+                }
             }
             if (cls == 1) {
                 while (i < n) {

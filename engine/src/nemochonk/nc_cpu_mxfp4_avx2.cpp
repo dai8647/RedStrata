@@ -628,5 +628,53 @@ void nc_mxfp4_rows_sparse_multi_avx2_impl(const uint8_t* packed_base, size_t pac
         else              rows_mx_sp_m<4>(packed_base, packed_stride, scale_base, scale_stride, nrows, nb, x_ptrs + m0, nz4_m, nz4_u, out_row_major + m0, cnt);
     }
 }
+
+// ============================================================================
+// Phase 3 Step 9: PRQuant C -> C+k Input Activation Gather + Single MXFP4 GEMM
+// ============================================================================
+void nc_prquant_gather_f32_avx2_impl(const float* src, float* dst, int orig_cols,
+                                     const int32_t* perm_idx, const int32_t* tail_src_idx,
+                                     int tail_k) noexcept {
+    if (perm_idx) {
+        int i = 0;
+        for (; i + 8 <= orig_cols; i += 8) {
+            const __m256i idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(perm_idx + i));
+            const __m256 v = _mm256_i32gather_ps(src, idx, 4);
+            _mm256_storeu_ps(dst + i, v);
+        }
+        for (; i < orig_cols; ++i) dst[i] = src[perm_idx[i]];
+    } else {
+        std::memcpy(dst, src, (size_t)orig_cols * sizeof(float));
+    }
+    float* tail_dst = dst + orig_cols;
+    for (int j = 0; j < tail_k; ++j) {
+        const int32_t sidx = tail_src_idx[j];
+        tail_dst[j] = (sidx >= 0) ? src[sidx] : 0.0f;
+    }
+}
+
+void nc_prquant_mxfp4_gemm_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
+                                     const uint8_t* scale_base, size_t scale_stride,
+                                     int nrows, int orig_cols,
+                                     const int32_t* perm_idx, const int32_t* tail_src_idx, int tail_k,
+                                     const float* const* x_ptrs, int cnt,
+                                     float* out_row_major) noexcept {
+    const int ext_cols = orig_cols + tail_k;
+    if (cnt <= 0 || nrows <= 0 || ext_cols <= 0 || (ext_cols & 31) != 0) return;
+    std::vector<float> ext_buf((size_t)cnt * (size_t)ext_cols);
+    std::vector<const float*> ext_ptrs((size_t)cnt);
+    for (int m = 0; m < cnt; ++m) {
+        float* dst = ext_buf.data() + (size_t)m * (size_t)ext_cols;
+        nc_prquant_gather_f32_avx2_impl(x_ptrs[m], dst, orig_cols, perm_idx, tail_src_idx, tail_k);
+        ext_ptrs[(size_t)m] = dst;
+    }
+    if (cnt == 1) {
+        nc_mxfp4_rows_sparse_avx2_impl(packed_base, packed_stride, scale_base, scale_stride,
+                                       nrows, ext_cols, ext_ptrs[0], out_row_major);
+    } else {
+        nc_mxfp4_rows_sparse_multi_avx2_impl(packed_base, packed_stride, scale_base, scale_stride,
+                                             nrows, ext_cols, ext_ptrs.data(), cnt, out_row_major);
+    }
+}
 }
 #endif

@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_mixers.inl - DSA and GDP mixer execution (included inside NcEngine::Impl).
     void run_dsa_mixer(GpuCtx& g, const DsaWeights& d, DsaCache& c, const NcConfig& cfg,
-                       const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int pos_start, int T,bool kv_only=false) {
+                       const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int pos_start, int T,
+                       bool kv_only = false, int dsa_layer_idx = -1) {
         auto live=capturing_step ? g.live_pos : nullptr;
         const int q_dim     = cfg.n_heads * cfg.head_dim;
         const int kv_dim    = cfg.n_kv_heads * cfg.head_dim;
@@ -33,53 +34,104 @@
             nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream);
         }
 
-        if (kv_tq4 && c.k_q4) {
-            sm86::tq4::nc_kv_cache_append_tq4(p_k, p_v, c.k_q4, c.k_scale, c.v_q4, c.v_scale, pos_start, T, g.stream, live);
-        } else {
-            nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, live);
-        }
-        nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
-        nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream, live);
-        if (quest_pages && c.idx_k_min && !live) {
-            sm86::tq4::quest_update_pages(c.idx_k_cache, c.idx_k_min, c.idx_k_max, pos_start, T, g.stream);
+        const bool use_quest = quest_pages && (c.idx_k_min != nullptr);
+        const bool use_lsa   = lsa_enable && (c.lsa_min_q8 != nullptr);
+        if (!mti_weak_pass) {
+            if (kv_tq4 && c.k_q4) {
+                sm86::tq4::nc_kv_cache_append_tq4(p_k, p_v, c.k_q4, c.k_scale, c.v_q4, c.v_scale, pos_start, T, g.stream, live);
+            } else {
+                nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, live);
+            }
+            nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
+            if (c.idx_k_is_int8 && c.idx_k_q8) {
+                sm86::tq4::idx_k_cache_append_q8(g.d_idx_kn, c.idx_k_q8, c.idx_k_scale, pos_start, T, g.stream, live);
+                if (use_lsa && !live) {
+                    hip_dsa::lsa_update_pages_q8(c.idx_k_q8, c.idx_k_scale, c.lsa_min_q8, c.lsa_max_q8, c.lsa_env_scale, pos_start, T, g.stream);
+                }
+            } else {
+                nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream, live);
+                if (use_quest && !live) {
+                    sm86::tq4::quest_update_pages(c.idx_k_cache, c.idx_k_min, c.idx_k_max, pos_start, T, g.stream);
+                }
+                if (use_lsa && !live) {
+                    hip_dsa::lsa_update_pages_bf16(c.idx_k_cache, c.lsa_min_q8, c.lsa_max_q8, c.lsa_env_scale, pos_start, T, g.stream);
+                }
+            }
         }
         if(kv_only)return;
 
+        if (dsa_layer_idx < 0) cli_last_dsa_idx = -1; // MTP head must not alias trunk CLI cache
         const int32_t* sparse_ptr = nullptr;
-        if (pos_start + T > cfg.dsa_topk) {
-            nc_layernorm_bf16(x_in, d.idx_q_norm_w, d.idx_q_norm_b, g.d_idx_qin, T, cfg.dim, cfg.dsa_norm_eps, g.stream);
-            nc_linear(g.cublas, g.d_idx_qin, d.idx_wq_b, g.d_idx_q, T, g.d_fp8_deq, g.stream);
-            if (!d.has_fused_in) {
-                nc_linear(g.cublas, x_in, d.idx_w_proj, g.d_idx_w, T, g.d_fp8_deq, g.stream);
-            }
-            if (quest_pages && c.idx_k_min && !live && (pos_start + T) > sm86::tq4::QUEST_CAND_TOKS) {
-                sm86::tq4::quest_dsa_indexer_topk(g.d_idx_q, p_iw, c.idx_k_cache, c.idx_k_min, c.idx_k_max,
-                                                  g.d_idx_scores, g.d_quest_pages, g.d_quest_cand_ids, g.d_idx_topk,
-                                                  pos_start, T, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk, g.stream);
-            } else {
-                nc_dsa_indexer_topk(g.d_idx_q, p_iw, c.idx_k_cache,
-                                    g.d_idx_scores, g.d_idx_topk,
-                                    pos_start, T, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk, g.stream, live, capacity, stable);
+        const int eff_pos_start = mti_weak_pass ? std::min(pos_start, 32) : pos_start;
+        if (!mti_weak_pass && pos_start + T > cfg.dsa_topk) {
+            // Phase 3 Step 8: LSA Cross-Layer Indexing (CLI, N<=2) on MTP verify token groups (T=2..4)
+            const bool can_cli_reuse = lsa_enable && lsa_cli_depth >= 2 && !live &&
+                                       (T >= 2 && T <= 4) && dsa_layer_idx >= 0 &&
+                                       ((dsa_layer_idx % lsa_cli_depth) != 0) &&
+                                       (cli_last_dsa_idx == dsa_layer_idx - 1) &&
+                                       (cli_last_pos == pos_start) && (cli_last_T == T);
+            if (!can_cli_reuse) {
+                nc_layernorm_bf16(x_in, d.idx_q_norm_w, d.idx_q_norm_b, g.d_idx_qin, T, cfg.dim, cfg.dsa_norm_eps, g.stream);
+                nc_linear(g.cublas, g.d_idx_qin, d.idx_wq_b, g.d_idx_q, T, g.d_fp8_deq, g.stream);
+                if (!d.has_fused_in) {
+                    nc_linear(g.cublas, x_in, d.idx_w_proj, g.d_idx_w, T, g.d_fp8_deq, g.stream);
+                }
+                if (use_lsa && !live) {
+                    if (c.idx_k_is_int8 && c.idx_k_q8) {
+                        hip_dsa::lsa_dsa_indexer_topk_q8(
+                            g.d_idx_q, p_iw, c.idx_k_q8, c.idx_k_scale,
+                            c.lsa_min_q8, c.lsa_max_q8, c.lsa_env_scale,
+                            g.d_idx_scores, g.d_quest_pages, g.d_quest_cand_ids, g.d_idx_topk,
+                            pos_start, T, lsa_sink_tokens, lsa_swa_tokens,
+                            cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk, g.stream);
+                    } else {
+                        hip_dsa::lsa_dsa_indexer_topk_bf16(
+                            g.d_idx_q, p_iw, c.idx_k_cache,
+                            c.lsa_min_q8, c.lsa_max_q8, c.lsa_env_scale,
+                            g.d_idx_scores, g.d_quest_pages, g.d_quest_cand_ids, g.d_idx_topk,
+                            pos_start, T, lsa_sink_tokens, lsa_swa_tokens,
+                            cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk, g.stream);
+                    }
+                } else if (quest_pages && c.idx_k_min && !c.idx_k_is_int8 && !live &&
+                           (pos_start + T) > sm86::tq4::QUEST_CAND_TOKS) {
+                    sm86::tq4::quest_dsa_indexer_topk(g.d_idx_q, p_iw, c.idx_k_cache, c.idx_k_min, c.idx_k_max,
+                                                      g.d_idx_scores, g.d_quest_pages, g.d_quest_cand_ids, g.d_idx_topk,
+                                                      pos_start, T, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk, g.stream);
+                } else if (c.idx_k_is_int8 && c.idx_k_q8) {
+                    nc_dsa_indexer_topk_q8(g.d_idx_q, p_iw, c.idx_k_q8, c.idx_k_scale,
+                                           g.d_idx_scores, g.d_idx_topk,
+                                           pos_start, T, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
+                                           g.stream, live, capacity, stable);
+                } else {
+                    nc_dsa_indexer_topk(g.d_idx_q, p_iw, c.idx_k_cache,
+                                        g.d_idx_scores, g.d_idx_topk,
+                                        pos_start, T, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk, g.stream, live, capacity, stable);
+                }
+                if (dsa_layer_idx >= 0) {
+                    cli_last_dsa_idx = dsa_layer_idx;
+                    cli_last_pos = pos_start;
+                    cli_last_T = T;
+                }
             }
             sparse_ptr = g.d_idx_topk;
         }
 
         if (kv_tq4 && c.k_q4) {
             sm86::tq4::nc_mqa_fast_tq4(p_q, c.k_q4, c.k_scale, c.v_q4, c.v_scale, sparse_ptr, cfg.dsa_topk,
-                g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml, pos_start, T, cfg.n_heads,
+                g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml, eff_pos_start, T, cfg.n_heads,
                 g.stream, live, rank >= 0 ? 32 : 8);
         } else if(rank>=0 || split_fast) {
             sm86::nc_mqa_fast_sm86(p_q,c.k_cache,c.v_cache,sparse_ptr,cfg.dsa_topk,
-                g.d_dsa_o,g.d_attn_split_o,g.d_attn_split_ml,pos_start,T,cfg.n_heads,
+                g.d_dsa_o,g.d_attn_split_o,g.d_attn_split_ml,eff_pos_start,T,cfg.n_heads,
                 cfg.head_dim,g.stream,live,rank>=0?32:8,nullptr,false);
-        } else if(stable && T<=4 && pos_start+1<128 && pos_start+T>=128) {
+        } else if(stable && T<=4 && eff_pos_start+1<128 && eff_pos_start+T>=128) {
             for(int i=0;i<T;i++)
                 nc_mqa_attention(p_q+i*q_dim,c.k_cache,c.v_cache,nullptr,cfg.dsa_topk,
                     g.d_dsa_o+i*q_dim,g.d_attn_split_o,g.d_attn_split_ml,
-                    pos_start+i,1,cfg.n_heads,cfg.head_dim,g.stream);
+                    eff_pos_start+i,1,cfg.n_heads,cfg.head_dim,g.stream);
         } else nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
                          g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
-                         pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, live);
+                         eff_pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, live);
         if(partial)nc_linear_f32(g.cublas,g.d_dsa_o,d.wo,partial,T,g.d_fp8_deq,g.stream);
         else nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream);
     }
@@ -108,7 +160,7 @@
             // Phase 6B-2: Zero-History MTP Verify Read-Only path (saves ~107 MiB VRAM across 32 GDP layers)
             if (split_fast && record_gdp_hist && T >= 1 && T <= 6 && hip_gdp_shape_ok &&
                 st.ver_fused != nullptr && st.ssm_hist == nullptr) {
-                cudaMemcpyAsync(st.ver_fused, g.d_gdp_fused,
+                (void)cudaMemcpyAsync(st.ver_fused, g.d_gdp_fused,
                                 (size_t)T * hip_gdp_prefill::FUSED_STRIDE * sizeof(__nv_bfloat16),
                                 cudaMemcpyDeviceToDevice, g.stream);
                 hip_gdp_prefill::GdpCommitDesc desc{
@@ -237,8 +289,8 @@
     bool ensure_wmma_meta_ring(GpuCtx& g, size_t need_ints) {
         if (g.wmma_meta_cap_ints >= need_ints && g.h_wmma_meta_ring[0] != nullptr) return true;
         for (int i = 0; i < GpuCtx::WMMA_META_RING; ++i) {
-            if (g.wmma_meta_ev[i]) { cudaEventSynchronize(g.wmma_meta_ev[i]); cudaEventDestroy(g.wmma_meta_ev[i]); g.wmma_meta_ev[i] = nullptr; }
-            if (g.h_wmma_meta_ring[i]) { cudaFreeHost(g.h_wmma_meta_ring[i]); g.h_wmma_meta_ring[i] = nullptr; }
+            if (g.wmma_meta_ev[i]) { (void)cudaEventSynchronize(g.wmma_meta_ev[i]); (void)cudaEventDestroy(g.wmma_meta_ev[i]); g.wmma_meta_ev[i] = nullptr; }
+            if (g.h_wmma_meta_ring[i]) { (void)cudaFreeHost(g.h_wmma_meta_ring[i]); g.h_wmma_meta_ring[i] = nullptr; }
         }
         size_t cap = std::max(need_ints, (size_t)65536);
         for (int i = 0; i < GpuCtx::WMMA_META_RING; ++i) {
@@ -324,7 +376,7 @@
             std::stable_sort(victims.begin(), victims.end(), [&](int a, int b) { return counts[a] < counts[b]; });
         }
 
-        cudaMemsetAsync(d_latent_accum, 0, (size_t)M_tok * 768 * sizeof(float), g.stream);
+        (void)cudaMemsetAsync(d_latent_accum, 0, (size_t)M_tok * 768 * sizeof(float), g.stream);
         if (m.use_qtip_vram) {
             sm86::qtip::k_had128_su_bf16<<<M_tok * (768 / 128), 32, 0, g.stream>>>(
                 d_latent_in, m.d_qtip_su_w1, d_lat_rot, 768);
@@ -357,13 +409,13 @@
                 if (wmma_wl.np > 0) {
                     const int ri = g.wmma_meta_cur;
                     g.wmma_meta_cur = (ri + 1) % GpuCtx::WMMA_META_RING;
-                    cudaEventSynchronize(g.wmma_meta_ev[ri]);
+                    (void)cudaEventSynchronize(g.wmma_meta_ev[ri]);
                     db.h_meta_pinned = g.h_wmma_meta_ring[ri];
                     bool ok = m.use_qtip_vram
                         ? hip_wmma::launch_qtip3_batch_wmma(qpool, d_lat_rot, d_latent_accum, wmma_wl, db, I, cfg.clamp_scale, g.stream)
                         : hip_wmma::launch_mxfp4_batch_wmma(pool, d_latent_in, d_latent_accum, wmma_wl, db, I, cfg.clamp_scale, g.stream);
                     if (!ok) return false;
-                    cudaEventRecord(g.wmma_meta_ev[ri], g.stream);
+                    (void)cudaEventRecord(g.wmma_meta_ev[ri], g.stream);
                 }
                 sub.clear();
                 cur_p = 0;
@@ -403,11 +455,11 @@
         }();
         auto enqueue_cold_batch = [&](int start_i, int b) {
             const int n = std::min(batch, n_cold - start_i);
-            cudaStreamWaitEvent(g.copy_stream, g.used[b], 0);
+            (void)cudaStreamWaitEvent(g.copy_stream, g.used[b], 0);
             for (int j = 0; j < n; ++j) {
                 const int e = cold[(size_t)(start_i + j)];
                 const size_t cbytes = m.vram_promo_bytes(e, eb);
-                cudaMemcpyAsync(g.slab[b] + (size_t)j * ebytes, m.vram_promo_src(e), cbytes,
+                (void)cudaMemcpyAsync(g.slab[b] + (size_t)j * ebytes, m.vram_promo_src(e), cbytes,
                                 cudaMemcpyHostToDevice, g.copy_stream);
                 if (m.use_qtip_v2) {
                     const auto& em = m.qtip_exp_meta[(size_t)e];
@@ -418,10 +470,10 @@
                 }
             }
             if (m.use_qtip_v2 && n > 0) {
-                cudaMemcpyAsync(g.d_slab_qtip_slots[b], g.h_slab_qtip_slots[b],
+                (void)cudaMemcpyAsync(g.d_slab_qtip_slots[b], g.h_slab_qtip_slots[b],
                                 (size_t)n * sizeof(QtipSlotDesc), cudaMemcpyHostToDevice, g.copy_stream);
             }
-            cudaEventRecord(g.ready[b], g.copy_stream);
+            (void)cudaEventRecord(g.ready[b], g.copy_stream);
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
             (void)cudaStreamQuery(g.copy_stream);
 #endif
@@ -462,7 +514,7 @@
             for (int j = 0; j < n; ++j) {
                 slab_list.push_back({cold[(size_t)(i + j)], j});
             }
-            cudaStreamWaitEvent(g.stream, g.ready[b], 0);
+            (void)cudaStreamWaitEvent(g.stream, g.ready[b], 0);
             if (!run_expert_list(slab_list, g.slab[b], m.use_qtip_v2 ? g.d_slab_qtip_slots[b] : nullptr)) return false;
 
             for (int j = 0; j < n && i + j < (cache_warm ? cache_warm : stage_warm) && i + j < int(victims.size()); ++j) {
@@ -478,7 +530,7 @@
                 stats.lru_promotions++;
                 stats.cache_d2d++;
             }
-            cudaEventRecord(g.used[b], g.stream);
+            (void)cudaEventRecord(g.used[b], g.stream);
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
             (void)cudaStreamQuery(g.stream);
 #endif
@@ -549,13 +601,13 @@
         const int batch=g.slab_size;
         for(int i=0;i<int(cold.size());i+=batch){
             int b=i/batch%2, n=std::min(batch,int(cold.size())-i);
-            cudaStreamWaitEvent(g.copy_stream,g.used[b],0);
+            (void)cudaStreamWaitEvent(g.copy_stream,g.used[b],0);
             SlabMap map;
             std::fill_n(map.slot,512,short(-1));
             for(int j=0;j<n;j++){
                 int e=cold[i+j];
                 map.slot[e]=j;
-                cudaMemcpyAsync(g.slab[b]+j*ebytes,m.vram_promo_src(e),m.vram_promo_bytes(e, eb),
+                (void)cudaMemcpyAsync(g.slab[b]+j*ebytes,m.vram_promo_src(e),m.vram_promo_bytes(e, eb),
                                 cudaMemcpyHostToDevice,g.copy_stream);
                 if (m.use_qtip_v2) {
                     const auto& em = m.qtip_exp_meta[(size_t)e];
@@ -566,11 +618,11 @@
                 }
             }
             if (m.use_qtip_v2 && n > 0) {
-                cudaMemcpyAsync(g.d_slab_qtip_slots[b], g.h_slab_qtip_slots[b],
+                (void)cudaMemcpyAsync(g.d_slab_qtip_slots[b], g.h_slab_qtip_slots[b],
                                 (size_t)n * sizeof(QtipSlotDesc), cudaMemcpyHostToDevice, g.copy_stream);
             }
-            cudaEventRecord(g.ready[b],g.copy_stream);
-            cudaStreamWaitEvent(g.stream,g.ready[b],0);
+            (void)cudaEventRecord(g.ready[b],g.copy_stream);
+            (void)cudaStreamWaitEvent(g.stream,g.ready[b],0);
             pool.data=g.slab[b];
             qpool.data=g.slab[b];
             qpool.d_slots = m.use_qtip_v2 ? g.d_slab_qtip_slots[b] : nullptr;
@@ -588,7 +640,7 @@
                 stats.lru_promotions++;
                 stats.cache_d2d++;
             }
-            cudaEventRecord(g.used[b],g.stream);
+            (void)cudaEventRecord(g.used[b],g.stream);
         }
         if(changed)publish(g,m);
         // Every original slot has been written exactly once across all the slabs.

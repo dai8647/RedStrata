@@ -2,6 +2,21 @@
 
 // Small partial-placement decode only. Never use the hint as a route.
 namespace strata::nemochonk::sm86::ahead {
+
+// SP-MoE 3-way route class tag (Hot VRAM resident / DMA slab / Cold CPU AVX2)
+enum class SpMoeClass : uint8_t {
+    HotVram = 0,
+    DmaSlab = 1,
+    ColdCpu = 2,
+};
+
+// PSR decoupled logical-vs-physical prefetch state tag (Step 4)
+enum class PsrSlotState : uint8_t {
+    Cold = 0,
+    LogicalReserved = 1,  // H2D in-flight; physical slot NOT yet exposed in exact mode
+    PhysicalReady = 2,    // H2D event retired; safe for zero-stall VRAM execution
+};
+
 struct Packet {
     int id[40];
     float weight[40];

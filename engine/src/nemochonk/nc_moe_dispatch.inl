@@ -142,10 +142,10 @@
                 sm86::ahead::publish<<<T,256,0,g.stream>>>(g.route_device, g.d_topk_ids,
                     g.d_topk_wts, g.d_latent_in, skip_hot ? active_map : nullptr,
                     nullptr, g.d_task_wt);
-                cudaEventRecord(g.route_ev, g.stream);
-                if (profile_split && T<=4) cudaEventRecord(g.hot_start, g.stream);
+                (void)cudaEventRecord(g.route_ev, g.stream);
+                if (profile_split && T<=4) (void)cudaEventRecord(g.hot_start, g.stream);
                 launch_split_hot_gpu(g, m, cfg, T, use_extra);
-                if (profile_split && T<=4) cudaEventRecord(g.hot_end, g.stream);
+                if (profile_split && T<=4) (void)cudaEventRecord(g.hot_end, g.stream);
                 plan.async_route_pending = true;
                 plan.async_use_extra = use_extra;
                 return;
@@ -160,8 +160,8 @@
                         g.d_topk_wts,g.d_latent_in,skip_hot?active_map:nullptr,
                         plan.target>=0?g.d_task_tok:nullptr,g.d_task_wt);
                 }else{
-                    cudaMemcpyAsync(g.h_topk_ids,g.d_topk_ids,T*K*sizeof(int),cudaMemcpyDeviceToHost,g.stream);
-                    cudaMemcpyAsync(g.h_topk_wts,g.d_topk_wts,T*K*sizeof(float),cudaMemcpyDeviceToHost,g.stream);
+                    (void)cudaMemcpyAsync(g.h_topk_ids,g.d_topk_ids,T*K*sizeof(int),cudaMemcpyDeviceToHost,g.stream);
+                    (void)cudaMemcpyAsync(g.h_topk_wts,g.d_topk_wts,T*K*sizeof(float),cudaMemcpyDeviceToHost,g.stream);
                 }
                 live::check(cudaStreamSynchronize(g.stream));
                 if(packed){
@@ -170,14 +170,21 @@
                 }
                 auto* policy=m.adaptive.get();
                 bool changed=false;
+                SpAcWindowSensor spac_win;
+                const bool use_spac = moe_spac && !prefill && T >= 2;
+                const bool use_cecar = cecar_evict && !prefill;
+                if (use_spac || use_cecar) spac_win.analyze(g.h_topk_ids, T * K);
                 if(policy){
                     if(policy->poll(m.promo_ev,m.expert_to_slot,m.slot_to_expert)){
                         changed=true;
                         ++stats.lru_promotions;
                         ++stats.cache_commits;
                     }
-                    if(prefill ? cache_warm : cache_budget)
-                        policy->observe(g.h_topk_ids,T*K,T,prefill);
+                    if(prefill ? cache_warm : cache_budget) {
+                        if (use_cecar) policy->observe_cecar(g.h_topk_ids, g.h_topk_wts, T*K, T, false, spac_win.win_cnt);
+                        else if (use_spac) policy->observe_spac(g.h_topk_ids, T*K, T, false, spac_win.win_cnt);
+                        else policy->observe(g.h_topk_ids,T*K,T,prefill);
+                    }
                 }
                 if(trace.is_open()){
                     trace<<m.ckpt_prefix<<" "<<T;
@@ -207,7 +214,7 @@
                 if(count){
                     if(!packed){
                         nc_bf16_to_f32(g.d_latent_in,g.d_latent_in_f32,T*L,g.stream);
-                        cudaMemcpyAsync(g.h_latent_in,g.d_latent_in_f32,T*L*sizeof(float),cudaMemcpyDeviceToHost,g.stream);
+                        (void)cudaMemcpyAsync(g.h_latent_in,g.d_latent_in_f32,T*L*sizeof(float),cudaMemcpyDeviceToHost,g.stream);
                     }
                     std::sort(active,active+count);
                     plan.cpu_groups.reserve(count);
@@ -238,10 +245,28 @@
                         std::copy_n(g.route_host->latent,T*L,g.h_latent_in);
                     }
                     if(admit && (!m.use_qtip_vram || m.qtip_host_shadow)){
-                        int e=policy->choose(active,count);
-                        if(e>=0 && m.qtip_can_promote_expert(e) && policy->victim(m.slot_to_expert,e)>=0){
-                            policy->submit(e,m.gpu_slot_ptr(policy->spare,eb),m.vram_promo_src(e),
-                                           m.vram_promo_bytes(e,eb),g.copy_stream,m.promo_ev);
+                        const bool psr_ok = (psr_mode == PsrMode::Off) || psr_ctrl.can_submit(m.moe_ordinal);
+                        int e = !psr_ok ? -1
+                              : (use_cecar ? policy->choose_cecar(active, count, spac_win.win_cnt)
+                              : (use_spac ? policy->choose_spac(active, count, spac_win.win_cnt)
+                                          : policy->choose(active, count)));
+                        const bool has_victim = (e >= 0) && (use_cecar
+                            ? (policy->victim_cecar(m.slot_to_expert, e, spac_win.win_cnt[e]) >= 0)
+                            : (use_spac
+                                ? (policy->victim_spac(m.slot_to_expert, e, spac_win.win_cnt[e]) >= 0)
+                                : (policy->victim(m.slot_to_expert, e) >= 0)));
+                        if(e>=0 && m.qtip_can_promote_expert(e) && has_victim){
+                            if (use_cecar) {
+                                policy->submit_cecar(e, spac_win.win_cnt[e], m.gpu_slot_ptr(policy->spare,eb), m.vram_promo_src(e),
+                                                     m.vram_promo_bytes(e,eb), g.copy_stream, m.promo_ev);
+                            } else if (use_spac) {
+                                policy->submit_spac(e, spac_win.win_cnt[e], m.gpu_slot_ptr(policy->spare,eb), m.vram_promo_src(e),
+                                                    m.vram_promo_bytes(e,eb), g.copy_stream, m.promo_ev);
+                            } else {
+                                policy->submit(e,m.gpu_slot_ptr(policy->spare,eb),m.vram_promo_src(e),
+                                               m.vram_promo_bytes(e,eb),g.copy_stream,m.promo_ev);
+                            }
+                            if (psr_mode != PsrMode::Off) psr_ctrl.register_submit(m.moe_ordinal, e, m.promo_ev);
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
                             (void)cudaStreamQuery(g.copy_stream);
 #endif
@@ -251,9 +276,9 @@
                     }
                 }
             }
-            if(profile_split && T<=4)cudaEventRecord(g.hot_start,g.stream);
+            if(profile_split && T<=4)(void)cudaEventRecord(g.hot_start,g.stream);
             launch_split_hot_gpu(g, m, cfg, T, use_extra);
-            if(profile_split && T<=4)cudaEventRecord(g.hot_end,g.stream);
+            if(profile_split && T<=4)(void)cudaEventRecord(g.hot_end,g.stream);
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
             else if(T<=4) (void)cudaStreamQuery(g.stream);
 #endif
@@ -271,12 +296,12 @@
         }
         nc_bf16_to_f32(g.d_latent_in, g.d_latent_in_f32, (int64_t)T * L, g.stream);
 
-        cudaMemcpyAsync(g.h_topk_ids, g.d_topk_ids, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream);
-        cudaMemcpyAsync(g.h_topk_wts, g.d_topk_wts, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
-        cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
-        cudaStreamSynchronize(g.stream);
+        (void)cudaMemcpyAsync(g.h_topk_ids, g.d_topk_ids, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream);
+        (void)cudaMemcpyAsync(g.h_topk_wts, g.d_topk_wts, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+        (void)cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+        (void)cudaStreamSynchronize(g.stream);
 
-        cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
+        (void)cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
 
         plan.cpu_groups.clear();
         plan.promote_candidates.clear();
@@ -338,12 +363,12 @@
             plan.n_gpu_tasks = gcnt;
             plan.n_peer_tasks = pcnt;
             if (gcnt > 0) {
-                cudaMemcpyAsync(g.d_w1_ptrs, g.h_w1_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
-                cudaMemcpyAsync(g.d_s1_ptrs, g.h_s1_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
-                cudaMemcpyAsync(g.d_w2_ptrs, g.h_w2_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
-                cudaMemcpyAsync(g.d_s2_ptrs, g.h_s2_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
-                cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)gcnt * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
-                cudaMemcpyAsync(g.d_task_wt, g.h_task_wt, (size_t)gcnt * sizeof(float), cudaMemcpyHostToDevice, g.stream);
+                (void)cudaMemcpyAsync(g.d_w1_ptrs, g.h_w1_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
+                (void)cudaMemcpyAsync(g.d_s1_ptrs, g.h_s1_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
+                (void)cudaMemcpyAsync(g.d_w2_ptrs, g.h_w2_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
+                (void)cudaMemcpyAsync(g.d_s2_ptrs, g.h_s2_ptrs, (size_t)gcnt * sizeof(void*), cudaMemcpyHostToDevice, g.stream);
+                (void)cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)gcnt * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
+                (void)cudaMemcpyAsync(g.d_task_wt, g.h_task_wt, (size_t)gcnt * sizeof(float), cudaMemcpyHostToDevice, g.stream);
             }
         } else {
             // Prefill T>1: bucket GPU0, Peer GPU, and CPU tokens by expert ID
@@ -447,9 +472,9 @@
             plan.n_peer_tasks = p_tok_off;
             plan.n_peer_groups = p_grp_cnt;
             if (grp_cnt > 0) {
-                cudaMemcpyAsync(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream);
-                cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)tok_off * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
-                cudaMemcpyAsync(g.d_task_wt, g.h_task_wt, (size_t)tok_off * sizeof(float), cudaMemcpyHostToDevice, g.stream);
+                (void)cudaMemcpyAsync(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream);
+                (void)cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)tok_off * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
+                (void)cudaMemcpyAsync(g.d_task_wt, g.h_task_wt, (size_t)tok_off * sizeof(float), cudaMemcpyHostToDevice, g.stream);
             }
         }
 
@@ -459,26 +484,26 @@
             uint16_t* dst_bf16 = reinterpret_cast<uint16_t*>(peer.h_latent_in_bf16);
             for (int i = 0; i < n_lat; ++i) dst_bf16[i] = host_f32_to_bf16(g.h_latent_in[i]);
 
-            cudaSetDevice(peer.dev_id);
-            cudaMemsetAsync(peer.d_latent_accum, 0, (size_t)n_lat * sizeof(float), peer.stream);
-            cudaMemcpyAsync(peer.d_latent_in, peer.h_latent_in_bf16, (size_t)n_lat * sizeof(__nv_bfloat16),
+            (void)cudaSetDevice(peer.dev_id);
+            (void)cudaMemsetAsync(peer.d_latent_accum, 0, (size_t)n_lat * sizeof(float), peer.stream);
+            (void)cudaMemcpyAsync(peer.d_latent_in, peer.h_latent_in_bf16, (size_t)n_lat * sizeof(__nv_bfloat16),
                             cudaMemcpyHostToDevice, peer.stream);
             if (!plan.use_grouped_gpu) {
                 int pcnt = plan.n_peer_tasks;
-                cudaMemcpyAsync(peer.d_w1_ptrs, peer.h_w1_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
-                cudaMemcpyAsync(peer.d_s1_ptrs, peer.h_s1_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
-                cudaMemcpyAsync(peer.d_w2_ptrs, peer.h_w2_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
-                cudaMemcpyAsync(peer.d_s2_ptrs, peer.h_s2_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
-                cudaMemcpyAsync(peer.d_task_tok, peer.h_task_tok, (size_t)pcnt * sizeof(int32_t), cudaMemcpyHostToDevice, peer.stream);
-                cudaMemcpyAsync(peer.d_task_wt, peer.h_task_wt, (size_t)pcnt * sizeof(float), cudaMemcpyHostToDevice, peer.stream);
+                (void)cudaMemcpyAsync(peer.d_w1_ptrs, peer.h_w1_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
+                (void)cudaMemcpyAsync(peer.d_s1_ptrs, peer.h_s1_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
+                (void)cudaMemcpyAsync(peer.d_w2_ptrs, peer.h_w2_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
+                (void)cudaMemcpyAsync(peer.d_s2_ptrs, peer.h_s2_ptrs, (size_t)pcnt * sizeof(void*), cudaMemcpyHostToDevice, peer.stream);
+                (void)cudaMemcpyAsync(peer.d_task_tok, peer.h_task_tok, (size_t)pcnt * sizeof(int32_t), cudaMemcpyHostToDevice, peer.stream);
+                (void)cudaMemcpyAsync(peer.d_task_wt, peer.h_task_wt, (size_t)pcnt * sizeof(float), cudaMemcpyHostToDevice, peer.stream);
                 nc_mxfp4_experts_gpu_batched(
                     peer.d_latent_in, peer.d_w1_ptrs, peer.d_s1_ptrs, peer.d_w2_ptrs, peer.d_s2_ptrs,
                     peer.d_task_tok, peer.d_task_wt, peer.d_moe_inter, peer.d_latent_accum,
                     pcnt, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
             } else {
-                cudaMemcpyAsync(peer.d_groups, peer.h_groups, (size_t)plan.n_peer_groups * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, peer.stream);
-                cudaMemcpyAsync(peer.d_task_tok, peer.h_task_tok, (size_t)plan.n_peer_tasks * sizeof(int32_t), cudaMemcpyHostToDevice, peer.stream);
-                cudaMemcpyAsync(peer.d_task_wt, peer.h_task_wt, (size_t)plan.n_peer_tasks * sizeof(float), cudaMemcpyHostToDevice, peer.stream);
+                (void)cudaMemcpyAsync(peer.d_groups, peer.h_groups, (size_t)plan.n_peer_groups * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, peer.stream);
+                (void)cudaMemcpyAsync(peer.d_task_tok, peer.h_task_tok, (size_t)plan.n_peer_tasks * sizeof(int32_t), cudaMemcpyHostToDevice, peer.stream);
+                (void)cudaMemcpyAsync(peer.d_task_wt, peer.h_task_wt, (size_t)plan.n_peer_tasks * sizeof(float), cudaMemcpyHostToDevice, peer.stream);
                 nc_mxfp4_experts_gpu_grouped(
                     peer.d_latent_in, peer.d_groups, plan.n_peer_groups,
                     peer.d_task_tok, peer.d_task_wt, peer.d_moe_inter, peer.d_latent_accum,
@@ -490,11 +515,11 @@
                                         peer.d_blocks_finished, peer.d_done_flag_peer, plan.peer_wait_seq,
                                         peer.stream);
             } else {
-                cudaMemcpyAsync(peer.h_latent_out, peer.d_latent_accum, (size_t)n_lat * sizeof(float),
+                (void)cudaMemcpyAsync(peer.h_latent_out, peer.d_latent_accum, (size_t)n_lat * sizeof(float),
                                 cudaMemcpyDeviceToHost, peer.stream);
-                cudaEventRecord(peer.done_ev, peer.stream);
+                (void)cudaEventRecord(peer.done_ev, peer.stream);
             }
-            cudaSetDevice(g.dev_id);
+            (void)cudaSetDevice(g.dev_id);
         }
 
         plan.cpu_async_started = false;
@@ -503,7 +528,7 @@
 
         if (!plan.cpu_groups.empty()) {
             if (g.cpu_add_pending && g.cpu_add_done_ev) {
-                cudaEventSynchronize(g.cpu_add_done_ev);
+                (void)cudaEventSynchronize(g.cpu_add_done_ev);
                 g.cpu_add_pending = false;
             }
             std::memset(g.h_latent_cpu, 0, (size_t)T * L * sizeof(float));
@@ -538,18 +563,35 @@
             std::copy_n(g.route_host->id, T * K, g.h_topk_ids);
             std::copy_n(g.route_host->weight, T * K, g.h_topk_wts);
             auto* policy = m.adaptive.get();
-            if (policy && (prefill ? cache_warm : cache_budget))
-                policy->observe(g.h_topk_ids, T * K, T, prefill);
-            int active[512], count = 0;
-            for (int i = 0; i < T * K; ++i) {
-                int e = g.h_topk_ids[i];
-                if (slots[e] < 0) {
-                    if (cpu_buckets[e].empty()) active[count++] = e;
-                    cpu_buckets[e].push_back({i / K, g.h_topk_wts[i]});
-                    --stats.vram_expert_hits;
-                    ++stats.cpu_expert_misses;
-                }
+            SpAcWindowSensor spac_win;
+            const bool use_spac = moe_spac && !prefill && T >= 2;
+            const bool use_cecar = cecar_evict && !prefill;
+            if (use_spac || use_cecar) spac_win.analyze(g.h_topk_ids, T * K);
+            if (policy && (prefill ? cache_warm : cache_budget)) {
+                if (use_cecar) policy->observe_cecar(g.h_topk_ids, g.h_topk_wts, T * K, T, false, spac_win.win_cnt);
+                else if (use_spac) policy->observe_spac(g.h_topk_ids, T * K, T, false, spac_win.win_cnt);
+                else policy->observe(g.h_topk_ids, T * K, T, prefill);
             }
+            int active[512], count = 0;
+                for (int i = 0; i < T * K; ++i) {
+                    int e = g.h_topk_ids[i];
+                    if (slots[e] < 0) {
+                        // Phase 2B Step 6 CECAR opt-in cache-conditional pruning: skip uncached cold expert with wt < thresh
+                        if (cecar_prune_thresh > 0.0f && g.h_topk_wts[i] < cecar_prune_thresh) {
+                            --stats.vram_expert_hits;
+                            continue;
+                        }
+                        // Phase 2 Step 4 PSR steered (opt-in A/B only): skip ultra-low-weight cold tail expert
+                        if (psr_mode == PsrMode::Steered && g.h_topk_wts[i] < psr_steer_wcap) {
+                            --stats.vram_expert_hits;
+                            continue;
+                        }
+                        if (cpu_buckets[e].empty()) active[count++] = e;
+                        cpu_buckets[e].push_back({i / K, g.h_topk_wts[i]});
+                        --stats.vram_expert_hits;
+                        ++stats.cpu_expert_misses;
+                    }
+                }
             if (count > 0) {
                 std::sort(active, active + count);
                 plan.cpu_groups.clear();
@@ -580,29 +622,79 @@
                     b.clear();
                 }
 
-                // Stage 4 Apto Deque: sort ascending by token count (left=1-tok CPU, right=multi-tok GPU),
-                // dynamically steal n_gpu experts from the right end onto double-buffered g.slab[buf].
+                // Stage 4 Apto Deque / Phase 2 Step 3 HybriMoE descending load scheduler + SP-MoE 3-way overlap
                 int apto_buf = -1;
+                bool sp_cpu_async = false;
                 if (do_apto && (int)deque_items.size() >= 6) {
-                    std::stable_sort(deque_items.begin(), deque_items.end(),
-                                     [](const auto& a, const auto& b) { return a.second.count < b.second.count; });
                     const int total_items = (int)deque_items.size();
                     const int max_gpu = std::min(g.slab_size, total_items - 4);
-                    const int n_gpu = std::clamp((int)std::lround((float)total_items * apto_gpu_share), 2, std::max(2, max_gpu));
-                    const int n_cpu = total_items - n_gpu;
+                    std::vector<int> gpu_sel, cpu_sel;
+                    if (hybrimoe_sched) {
+                        std::vector<HybriMoEItem> hitems;
+                        hitems.reserve((size_t)total_items);
+                        for (int idx = 0; idx < total_items; ++idx) {
+                            hitems.push_back(HybriMoEItem{deque_items[(size_t)idx].first,
+                                                          deque_items[(size_t)idx].second.count, idx});
+                        }
+                        HybriMoEScheduler::partition(hitems, max_gpu, apto_gpu_share, 4, gpu_sel, cpu_sel);
+                        if (use_spac && (int)gpu_sel.size() > 0) {
+                            int n_multi = 0;
+                            for (int idx : gpu_sel) if (deque_items[(size_t)idx].second.count >= 2) ++n_multi;
+                            if (n_multi == 0 && total_items <= 10) {
+                                cpu_sel.insert(cpu_sel.begin(), gpu_sel.begin(), gpu_sel.end());
+                                gpu_sel.clear();
+                            }
+                        }
+                    } else {
+                        std::stable_sort(deque_items.begin(), deque_items.end(),
+                                         [](const auto& a, const auto& b) { return a.second.count < b.second.count; });
+                        int n_gpu = std::clamp((int)std::lround((float)total_items * apto_gpu_share), 2, std::max(2, max_gpu));
+                        if (use_spac) {
+                            int n_multi = 0;
+                            for (int idx = total_items - 1; idx >= 0 && deque_items[(size_t)idx].second.count >= 2; --idx) {
+                                ++n_multi;
+                            }
+                            if (n_multi >= 2) {
+                                n_gpu = std::min(n_gpu, std::min(n_multi, max_gpu));
+                            } else if (n_multi == 0 && total_items <= 10) {
+                                n_gpu = 0;
+                            }
+                        }
+                        const int n_cpu = total_items - n_gpu;
+                        for (int j = 0; j < n_gpu; ++j) gpu_sel.push_back(n_cpu + j);
+                        for (int j = 0; j < n_cpu; ++j) cpu_sel.push_back(j);
+                    }
+
+                    for (int idx : cpu_sel) plan.cpu_groups.push_back(deque_items[(size_t)idx].second);
+                    const int n_gpu = (int)gpu_sel.size();
+
+                    // Phase 2 Step 3 (SP-MoE): launch 6-core AVX2 CPU group ASYNCHRONOUSLY BEFORE DMA/slab enqueue
+                    // so Hot VRAM GEMM (Stream 0), DMA H2D (copy_stream), and CPU AVX2 overlap in 3-way parallel!
+                    if (sp_moe_overlap && overlap_cpu && !plan.cpu_groups.empty()) {
+                        if (g.cpu_add_pending && g.cpu_add_done_ev) {
+                            (void)cudaEventSynchronize(g.cpu_add_done_ev);
+                            g.cpu_add_pending = false;
+                        }
+                        std::memset(g.h_latent_cpu, 0, (size_t)T * L * sizeof(float));
+                        cpu_pool->start_groups_async(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
+                                                     g.route_host->latent, g.h_latent_cpu, T, L, I, cfg.clamp_scale);
+                        sp_cpu_async = true;
+                    }
+
+                    if (n_gpu > 0) {
                     apto_buf = g.slab_cur;
                     g.slab_cur ^= 1;
 
                     // Priority PCIe H2D into g.slab[apto_buf] BEFORE background cache admission
-                    cudaStreamWaitEvent(g.copy_stream, g.used[apto_buf], 0);
+                    (void)cudaStreamWaitEvent(g.copy_stream, g.used[apto_buf], 0);
                     sm86::mx::SlabMap smap;
                     std::fill_n(smap.slot, 512, short(-1));
                     const size_t apto_stride = m.vram_expert_bytes(eb);
                     for (int j = 0; j < n_gpu; ++j) {
-                        int e = deque_items[(size_t)(n_cpu + j)].first;
+                        int e = deque_items[(size_t)gpu_sel[(size_t)j]].first;
                         smap.slot[e] = (short)j;
                         const size_t cbytes = m.vram_promo_bytes(e, eb);
-                        cudaMemcpyAsync(g.slab[apto_buf] + (size_t)j * apto_stride, m.vram_promo_src(e), cbytes,
+                        (void)cudaMemcpyAsync(g.slab[apto_buf] + (size_t)j * apto_stride, m.vram_promo_src(e), cbytes,
                                         cudaMemcpyHostToDevice, g.copy_stream);
                         if (m.use_qtip_v2) {
                             const auto& em = m.qtip_exp_meta[(size_t)e];
@@ -613,14 +705,14 @@
                         }
                     }
                     if (m.use_qtip_v2) {
-                        cudaMemcpyAsync(g.d_slab_qtip_slots[apto_buf], g.h_slab_qtip_slots[apto_buf],
+                        (void)cudaMemcpyAsync(g.d_slab_qtip_slots[apto_buf], g.h_slab_qtip_slots[apto_buf],
                                         (size_t)n_gpu * sizeof(QtipSlotDesc), cudaMemcpyHostToDevice, g.copy_stream);
                     }
-                    cudaEventRecord(g.ready[apto_buf], g.copy_stream);
+                    (void)cudaEventRecord(g.ready[apto_buf], g.copy_stream);
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
                     (void)cudaStreamQuery(g.copy_stream);
 #endif
-                    cudaStreamWaitEvent(g.stream, g.ready[apto_buf], 0);
+                    (void)cudaStreamWaitEvent(g.stream, g.ready[apto_buf], 0);
                     if (m.use_qtip_vram) {
                         sm86::qtip::QtipPool slab_qpool{
                             g.slab[apto_buf], m.qtip_lay.total(),
@@ -637,26 +729,63 @@
                         sm86::mx::split_slab_add(g.d_latent_in, slab_pool, g.d_topk_ids, g.d_topk_wts, g.mx_work,
                             g.d_latent_accum, T, cfg.expert_hidden_dim, g.stream, smap, cfg.clamp_scale);
                     }
-                    cudaEventRecord(g.used[apto_buf], g.stream);
+                    (void)cudaEventRecord(g.used[apto_buf], g.stream);
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
                     (void)cudaStreamQuery(g.stream);
 #endif
-                    for (int j = 0; j < n_cpu; ++j) plan.cpu_groups.push_back(deque_items[(size_t)j].second);
                     stats.apto_steals += 1;
                     stats.apto_experts_gpu += (uint64_t)n_gpu;
+                    }
                 } else if (do_apto) {
                     for (auto& it : deque_items) plan.cpu_groups.push_back(it.second);
+                }
+
+                // HybriMoE LPT (descending token count) for non-Apto CPU groups as well (eliminates 6-core tail stragglers)
+                if (hybrimoe_sched && !sp_cpu_async && plan.cpu_groups.size() > 1) {
+                    std::stable_sort(plan.cpu_groups.begin(), plan.cpu_groups.end(),
+                                     [](const CpuExpertGroup& a, const CpuExpertGroup& b) { return a.count > b.count; });
+                }
+                if (sp_moe_overlap && overlap_cpu && !sp_cpu_async && !plan.cpu_groups.empty()) {
+                    if (g.cpu_add_pending && g.cpu_add_done_ev) {
+                        (void)cudaEventSynchronize(g.cpu_add_done_ev);
+                        g.cpu_add_pending = false;
+                    }
+                    std::memset(g.h_latent_cpu, 0, (size_t)T * L * sizeof(float));
+                    cpu_pool->start_groups_async(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
+                                                 g.route_host->latent, g.h_latent_cpu, T, L, I, cfg.clamp_scale);
+                    sp_cpu_async = true;
                 }
 
                 stats.cpu_groups += plan.cpu_groups.size();
                 bool admit = policy && !prefill && cache_budget && admissions.eligible();
                 if (admit && (!m.use_qtip_vram || m.qtip_host_shadow)) {
-                    const int* cand_arr = (T >= 3 && prio_cnt > 0) ? prio_active : active;
-                    const int  cand_cnt = (T >= 3 && prio_cnt > 0) ? prio_cnt : count;
-                    int e = policy->choose(cand_arr, cand_cnt);
-                    if (e >= 0 && m.qtip_can_promote_expert(e) && policy->victim(m.slot_to_expert, e) >= 0) {
-                        policy->submit(e, m.gpu_slot_ptr(policy->spare, eb), m.vram_promo_src(e),
-                                       m.vram_promo_bytes(e, eb), g.copy_stream, m.promo_ev);
+                    const bool psr_ok = (psr_mode == PsrMode::Off) || psr_ctrl.can_submit(m.moe_ordinal);
+                    int e = -1;
+                    bool has_victim = false;
+                    if (psr_ok && use_cecar) {
+                        e = policy->choose_cecar(active, count, spac_win.win_cnt);
+                        has_victim = (e >= 0) && (policy->victim_cecar(m.slot_to_expert, e, spac_win.win_cnt[e]) >= 0);
+                    } else if (psr_ok && use_spac) {
+                        e = policy->choose_spac(active, count, spac_win.win_cnt);
+                        has_victim = (e >= 0) && (policy->victim_spac(m.slot_to_expert, e, spac_win.win_cnt[e]) >= 0);
+                    } else if (psr_ok) {
+                        const int* cand_arr = (T >= 3 && prio_cnt > 0) ? prio_active : active;
+                        const int  cand_cnt = (T >= 3 && prio_cnt > 0) ? prio_cnt : count;
+                        e = policy->choose(cand_arr, cand_cnt);
+                        has_victim = (e >= 0) && (policy->victim(m.slot_to_expert, e) >= 0);
+                    }
+                    if (e >= 0 && m.qtip_can_promote_expert(e) && has_victim) {
+                        if (use_cecar) {
+                            policy->submit_cecar(e, spac_win.win_cnt[e], m.gpu_slot_ptr(policy->spare, eb), m.vram_promo_src(e),
+                                                 m.vram_promo_bytes(e, eb), g.copy_stream, m.promo_ev);
+                        } else if (use_spac) {
+                            policy->submit_spac(e, spac_win.win_cnt[e], m.gpu_slot_ptr(policy->spare, eb), m.vram_promo_src(e),
+                                                m.vram_promo_bytes(e, eb), g.copy_stream, m.promo_ev);
+                        } else {
+                            policy->submit(e, m.gpu_slot_ptr(policy->spare, eb), m.vram_promo_src(e),
+                                           m.vram_promo_bytes(e, eb), g.copy_stream, m.promo_ev);
+                        }
+                        if (psr_mode != PsrMode::Off) psr_ctrl.register_submit(m.moe_ordinal, e, m.promo_ev);
 #if defined(__HIP_PLATFORM_AMD__) && defined(_WIN32)
                         (void)cudaStreamQuery(g.copy_stream);
 #endif
@@ -664,14 +793,18 @@
                         ++stats.cache_submits;
                     }
                 }
-                if (g.cpu_add_pending && g.cpu_add_done_ev) {
-                    cudaEventSynchronize(g.cpu_add_done_ev);
-                    g.cpu_add_pending = false;
-                }
-                std::memset(g.h_latent_cpu, 0, (size_t)T * L * sizeof(float));
                 auto w0 = profile_split ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                cpu_pool->run_groups(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
-                                     g.route_host->latent, g.h_latent_cpu, T, L, I, cfg.clamp_scale);
+                if (sp_cpu_async) {
+                    cpu_pool->wait_groups_async();
+                } else {
+                    if (g.cpu_add_pending && g.cpu_add_done_ev) {
+                        (void)cudaEventSynchronize(g.cpu_add_done_ev);
+                        g.cpu_add_pending = false;
+                    }
+                    std::memset(g.h_latent_cpu, 0, (size_t)T * L * sizeof(float));
+                    cpu_pool->run_groups(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
+                                         g.route_host->latent, g.h_latent_cpu, T, L, I, cfg.clamp_scale);
+                }
                 // Self-adaptive equilibrium feedback: check if PCIe finished before CPU
                 if (apto_buf >= 0) {
                     if (cudaEventQuery(g.ready[apto_buf]) == cudaSuccess) {
@@ -689,7 +822,7 @@
                 if (fuse_ops && g.d_latent_cpu_mapped) {
                     cpu_add_ptr = g.d_latent_cpu_mapped;
                 } else {
-                    cudaMemcpyAsync(g.d_latent_cpu_in, g.h_latent_cpu, (size_t)T * L * sizeof(float),
+                    (void)cudaMemcpyAsync(g.d_latent_cpu_in, g.h_latent_cpu, (size_t)T * L * sizeof(float),
                                     cudaMemcpyHostToDevice, g.stream);
                     nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)T * L, g.stream);
                 }
@@ -719,8 +852,8 @@
                 nc_wait_flag_ge(peer.d_done_flag_main, plan.peer_wait_seq, g.stream);
                 nc_add_f32(g.d_latent_accum, peer.d_latent_out_main, (int64_t)n_lat, g.stream);
             } else {
-                cudaEventSynchronize(peer.done_ev);
-                cudaMemcpyAsync(g.d_latent_cpu_in, peer.h_latent_out, (size_t)n_lat * sizeof(float),
+                (void)cudaEventSynchronize(peer.done_ev);
+                (void)cudaMemcpyAsync(g.d_latent_cpu_in, peer.h_latent_out, (size_t)n_lat * sizeof(float),
                                 cudaMemcpyHostToDevice, g.stream);
                 nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)n_lat, g.stream);
             }
@@ -728,8 +861,8 @@
 
         if(profile_split && T<=4){
             float ms=0;
-            cudaEventSynchronize(g.hot_end);
-            cudaEventElapsedTime(&ms,g.hot_start,g.hot_end);
+            (void)cudaEventSynchronize(g.hot_end);
+            (void)cudaEventElapsedTime(&ms,g.hot_start,g.hot_end);
             stats.hot_ms+=ms;
         }
         if (!plan.cpu_groups.empty()) {
@@ -749,7 +882,7 @@
             if (fuse_ops && g.d_latent_cpu_mapped) {
                 cpu_add_ptr = g.d_latent_cpu_mapped;
             } else {
-                cudaMemcpyAsync(g.d_latent_cpu_in, g.h_latent_cpu, (size_t)T * L * sizeof(float),
+                (void)cudaMemcpyAsync(g.d_latent_cpu_in, g.h_latent_cpu, (size_t)T * L * sizeof(float),
                                 cudaMemcpyHostToDevice, g.stream);
                 nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)T * L, g.stream);
             }
@@ -758,7 +891,7 @@
         if (cpu_add_ptr != nullptr) {
             nc_add_rmsnorm_f32_to_bf16(g.d_latent_accum, cpu_add_ptr, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream);
             if (g.cpu_add_done_ev) {
-                cudaEventRecord(g.cpu_add_done_ev, g.stream);
+                (void)cudaEventRecord(g.cpu_add_done_ev, g.stream);
                 g.cpu_add_pending = true;
             }
         } else {
@@ -788,11 +921,11 @@
                         m.slot_to_expert[(size_t)victim_slot] = -1;
                         const size_t pbytes = m.vram_promo_bytes(cand, eb);
                         std::memcpy(g.h_promo_ring[ri], m.vram_promo_src(cand), pbytes);
-                        cudaMemcpyAsync(m.gpu_slot_ptr(victim_slot, eb),
+                        (void)cudaMemcpyAsync(m.gpu_slot_ptr(victim_slot, eb),
                                         g.h_promo_ring[ri], pbytes,
                                         cudaMemcpyHostToDevice, g.copy_stream);
-                        cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
-                        cudaEventRecord(m.promo_ev, g.copy_stream);
+                        (void)cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
+                        (void)cudaEventRecord(m.promo_ev, g.copy_stream);
                         g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
                         m.promo_in_flight = true;
                         m.promo_cand = cand;

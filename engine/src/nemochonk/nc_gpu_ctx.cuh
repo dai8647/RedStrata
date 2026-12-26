@@ -224,9 +224,19 @@ struct DsaCache {
     __half*        k_scale = nullptr;
     uint32_t*      v_q4 = nullptr;
     __half*        v_scale = nullptr;
-    __nv_bfloat16* idx_k_cache = nullptr;
+    __nv_bfloat16* idx_k_cache = nullptr;      // BF16 K_index (VRAM or mapped Host RAM)
+    int8_t*        idx_k_q8 = nullptr;         // IndexServe INT8 K_index [max_ctx, 128] (VRAM or mapped Host RAM)
+    __half*        idx_k_scale = nullptr;      // IndexServe per-token scale [max_ctx]
+    void*          h_idx_k_host = nullptr;     // Pinned host allocation when idx_k_host_offload=true
+    void*          h_idx_k_scale_host = nullptr;
+    bool           idx_k_is_int8 = false;
+    bool           idx_k_is_host = false;
     __nv_bfloat16* idx_k_min = nullptr;
     __nv_bfloat16* idx_k_max = nullptr;
+    // Phase 3 Step 8 (LSA-16): tight 16-token INT8 conservative envelopes in VRAM (~18 MiB total at 128K)
+    int8_t*        lsa_min_q8 = nullptr;
+    int8_t*        lsa_max_q8 = nullptr;
+    __half*        lsa_env_scale = nullptr;
 };
 
 struct MtpWeights {
@@ -427,33 +437,33 @@ struct GpuCtx {
     }
 
     void free_all() {
-        cudaSetDevice(dev_id);
-        if (copy_stream) cudaStreamSynchronize(copy_stream);
-        if (stream) cudaStreamSynchronize(stream);
+        (void)cudaSetDevice(dev_id);
+        if (copy_stream) (void)cudaStreamSynchronize(copy_stream);
+        if (stream) (void)cudaStreamSynchronize(stream);
         for (int i = 0; i < PROMO_RING; ++i) {
-            if (promo_ring_ev[i]) { cudaEventDestroy(promo_ring_ev[i]); promo_ring_ev[i] = nullptr; }
-            if (h_promo_ring[i])  { cudaFreeHost(h_promo_ring[i]); h_promo_ring[i] = nullptr; }
+            if (promo_ring_ev[i]) { (void)cudaEventDestroy(promo_ring_ev[i]); promo_ring_ev[i] = nullptr; }
+            if (h_promo_ring[i])  { (void)cudaFreeHost(h_promo_ring[i]); h_promo_ring[i] = nullptr; }
         }
         for (int i = 0; i < WMMA_META_RING; ++i) {
-            if (wmma_meta_ev[i])     { cudaEventDestroy(wmma_meta_ev[i]); wmma_meta_ev[i] = nullptr; }
-            if (h_wmma_meta_ring[i]) { cudaFreeHost(h_wmma_meta_ring[i]); h_wmma_meta_ring[i] = nullptr; }
+            if (wmma_meta_ev[i])     { (void)cudaEventDestroy(wmma_meta_ev[i]); wmma_meta_ev[i] = nullptr; }
+            if (h_wmma_meta_ring[i]) { (void)cudaFreeHost(h_wmma_meta_ring[i]); h_wmma_meta_ring[i] = nullptr; }
         }
         wmma_meta_cap_ints = 0;
         for(int i=0;i<2;i++){
-            if(ready[i])cudaEventDestroy(ready[i]);
-            if(used[i])cudaEventDestroy(used[i]);
+            if(ready[i])(void)cudaEventDestroy(ready[i]);
+            if(used[i])(void)cudaEventDestroy(used[i]);
         }
-        if(consumed){cudaEventDestroy(consumed);consumed=nullptr;}
-        if(handoff){cudaEventDestroy(handoff);handoff=nullptr;}
-        if(hot_start)cudaEventDestroy(hot_start);
-        if(hot_end)cudaEventDestroy(hot_end);
-        if(route_ev)cudaEventDestroy(route_ev);
-        if(cpu_add_done_ev)cudaEventDestroy(cpu_add_done_ev);
+        if(consumed){(void)cudaEventDestroy(consumed);consumed=nullptr;}
+        if(handoff){(void)cudaEventDestroy(handoff);handoff=nullptr;}
+        if(hot_start)(void)cudaEventDestroy(hot_start);
+        if(hot_end)(void)cudaEventDestroy(hot_end);
+        if(route_ev)(void)cudaEventDestroy(route_ev);
+        if(cpu_add_done_ev)(void)cudaEventDestroy(cpu_add_done_ev);
         cpu_add_pending = false;
-        for(auto& s:segments)if(s.second)cudaGraphExecDestroy(s.second);
-        for (void* p : allocs) cudaFree(p);
+        for(auto& s:segments)if(s.second)(void)cudaGraphExecDestroy(s.second);
+        for (void* p : allocs) (void)cudaFree(p);
         allocs.clear();
-        auto free_host = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+        auto free_host = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
         free_host(h_topk_ids); free_host(h_topk_wts);
         free_host(h_cache_map);
         free_host(route_host);
@@ -465,8 +475,8 @@ struct GpuCtx {
         free_host(h_slab_qtip_slots[0]); free_host(h_slab_qtip_slots[1]);
         if (wy_handle) { cublasDestroy(wy_handle); wy_handle=nullptr; }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
-        if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
-        if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+        if (copy_stream) { (void)cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
+        if (stream) { (void)cudaStreamDestroy(stream); stream = nullptr; }
     }
 };
 
@@ -526,14 +536,14 @@ struct PeerCtx {
 
     void free_all() {
         if (dev_id >= 0) {
-            cudaSetDevice(dev_id);
-            if (stream) cudaStreamSynchronize(stream);
-            for (void* p : allocs) cudaFree(p);
+            (void)cudaSetDevice(dev_id);
+            if (stream) (void)cudaStreamSynchronize(stream);
+            for (void* p : allocs) (void)cudaFree(p);
             allocs.clear();
-            if (done_ev) { cudaEventDestroy(done_ev); done_ev = nullptr; }
-            if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+            if (done_ev) { (void)cudaEventDestroy(done_ev); done_ev = nullptr; }
+            if (stream) { (void)cudaStreamDestroy(stream); stream = nullptr; }
         }
-        auto free_host = [](auto*& p) { if (p) { cudaFreeHost((void*)p); p = nullptr; } };
+        auto free_host = [](auto*& p) { if (p) { (void)cudaFreeHost((void*)p); p = nullptr; } };
         free_host(h_latent_in_bf16);
         free_host(h_w1_ptrs); free_host(h_s1_ptrs);
         free_host(h_w2_ptrs); free_host(h_s2_ptrs);

@@ -225,4 +225,81 @@ inline void nc_mxfp4_decode_sm86(const __nv_bfloat16 *x, mx::Pool pool, const in
             decode::launch<4, false, false, 8, 16, false, 128, true>(x, pool, ids, wt, work, y, stream, clamp);
     }
 }
+
+// ============================================================================
+// Phase 3 Step 9: PRQuant GPU Input Activation Gather (C -> C+k) + Single MXFP4 GEMM
+// Copies k outlier channels (+ optional permutation) into x_ext[T, C+k] and executes
+// a single extended MXFP4 GEMM reusing sm86::decode::dot8/read_weight.
+// ============================================================================
+namespace decode {
+static __global__ void k_prquant_gather_bf16(const B* __restrict__ x_in,
+                                             B* __restrict__ x_ext,
+                                             int T, int orig_cols, int ext_cols,
+                                             const int32_t* __restrict__ perm_idx,
+                                             const int32_t* __restrict__ tail_src_idx) {
+    const int t = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T || c >= ext_cols) return;
+    const B* src = x_in + (size_t)t * orig_cols;
+    B* dst = x_ext + (size_t)t * ext_cols;
+    if (c < orig_cols) {
+        const int sidx = perm_idx ? perm_idx[c] : c;
+        dst[c] = src[sidx];
+    } else {
+        const int sidx = tail_src_idx[c - orig_cols];
+        dst[c] = (sidx >= 0) ? src[sidx] : __float2bfloat16(0.0f);
+    }
+}
+
+// Single-pass MXFP4 GEMM over extended K = G_ext * 32 columns:
+// y[t, r] = sum_{g=0..G_ext-1} dot(w_mx4[r, g], x_ext[t, g])
+static __global__ void k_prquant_mxfp4_gemm_bf16(const B* __restrict__ x_ext,
+                                                 const uint8_t* __restrict__ w_packed,
+                                                 size_t packed_stride,
+                                                 const uint8_t* __restrict__ w_scale,
+                                                 size_t scale_stride,
+                                                 float* __restrict__ y_out,
+                                                 int T, int nrows, int G_ext) {
+    const int t = blockIdx.y;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + wid;
+    if (t >= T || row >= nrows) return;
+
+    const uint4* b_row = reinterpret_cast<const uint4*>(w_packed + (size_t)row * packed_stride);
+    const uint8_t* s_row = w_scale + (size_t)row * scale_stride;
+    const uint4* x_row = reinterpret_cast<const uint4*>(x_ext + (size_t)t * (size_t)(G_ext * 32));
+
+    float acc = 0.0f;
+    for (int g = lane; g < G_ext; g += 32) {
+        const uint8_t e = s_row[g];
+        if (e == 0) continue;
+        const uint4 v = read_weight<false>(b_row + g);
+        const float sc = 0.5f * __uint_as_float(static_cast<unsigned>(e) << 23);
+        const uint4* a = x_row + g * 4;
+        acc += (dot8(v.x, a[0]) + dot8(v.y, a[1]) + dot8(v.z, a[2]) + dot8(v.w, a[3])) * sc;
+    }
+#pragma unroll
+    for (int r = 16; r; r >>= 1) acc += __shfl_xor_sync(~0u, acc, r);
+    if (lane == 0) y_out[(size_t)t * nrows + row] = acc;
+}
+} // namespace decode
+
+inline void launch_prquant_gather_mxfp4_bf16(const __nv_bfloat16* x_in,
+                                             __nv_bfloat16* x_ext_scratch,
+                                             const uint8_t* w_packed, size_t packed_stride,
+                                             const uint8_t* w_scale, size_t scale_stride,
+                                             float* y_out,
+                                             int T, int nrows, int orig_cols, int ext_cols,
+                                             const int32_t* d_perm_idx,
+                                             const int32_t* d_tail_src_idx,
+                                             cudaStream_t stream) {
+    if (T <= 0 || nrows <= 0 || ext_cols <= 0 || (ext_cols & 31) != 0) return;
+    dim3 g_gather((ext_cols + 255) / 256, T);
+    decode::k_prquant_gather_bf16<<<g_gather, 256, 0, stream>>>(
+        x_in, x_ext_scratch, T, orig_cols, ext_cols, d_perm_idx, d_tail_src_idx);
+    dim3 g_gemm((nrows + 3) / 4, T);
+    decode::k_prquant_mxfp4_gemm_bf16<<<g_gemm, 128, 0, stream>>>(
+        x_ext_scratch, w_packed, packed_stride, w_scale, scale_stride, y_out, T, nrows, ext_cols / 32);
+}
 } // namespace strata::nemochonk::sm86

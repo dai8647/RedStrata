@@ -615,4 +615,98 @@ inline void quest_dsa_indexer_topk(const B* q_idx, const B* w_idx,
     k_quest_compact_topk<<<T, 256, 0, stream>>>(score_scratch, cand_id_scratch, topk_out, topk);
 }
 
+// ============================================================================
+// Phase 3 Step 8: IndexServe Symmetric INT8 K_index Quantization (arXiv:2611.41127)
+// Halves K_index VRAM (256 B/tok -> 130 B/tok) and doubles indexer HBM throughput.
+// Also supports zero-copy mapped Host-RAM pointers for page-level Host offload.
+// ============================================================================
+static __global__ void k_idx_k_cache_append_q8(const B* __restrict__ k_idx,
+                                               int8_t* __restrict__ idx_k_q8,
+                                               __half* __restrict__ idx_k_scale,
+                                               int pos_start, int T, const int* live) {
+    if (live) pos_start = *live;
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int lane = threadIdx.x; // 0..31, 4 elements/lane = 128 dims
+    const B* src = k_idx + (int64_t)t * 128;
+    const float v0 = float(src[lane]);
+    const float v1 = float(src[lane + 32]);
+    const float v2 = float(src[lane + 64]);
+    const float v3 = float(src[lane + 96]);
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+    for (int r = 16; r; r >>= 1) amax = fmaxf(amax, __shfl_xor_sync(~0u, amax, r));
+    const __half h_scale = __float2half(fmaxf(amax / 127.0f, 6.2e-5f));
+    const float inv_s = 1.0f / __half2float(h_scale);
+    const int dst_pos = pos_start + t;
+    if (lane == 0) idx_k_scale[dst_pos] = h_scale;
+    int8_t* dst = idx_k_q8 + (int64_t)dst_pos * 128;
+    auto qclamp = [&](float x) -> int8_t {
+        int q = __float2int_rn(x * inv_s);
+        return (int8_t)max(-127, min(127, q));
+    };
+    dst[lane]      = qclamp(v0);
+    dst[lane + 32] = qclamp(v1);
+    dst[lane + 64] = qclamp(v2);
+    dst[lane + 96] = qclamp(v3);
+}
+
+inline void idx_k_cache_append_q8(const B* k_idx, int8_t* idx_k_q8, __half* idx_k_scale,
+                                  int pos_start, int T, cudaStream_t stream, const int* live = nullptr) {
+    if (T <= 0) return;
+    k_idx_k_cache_append_q8<<<T, 32, 0, stream>>>(k_idx, idx_k_q8, idx_k_scale, pos_start, T, live);
+}
+
+// Full-context DSA indexer scores directly from IndexServe INT8 K_index
+static __global__ void k_dsa_indexer_scores_q8(const B* __restrict__ q_idx,
+                                               const B* __restrict__ w_idx,
+                                               const int8_t* __restrict__ idx_k_q8,
+                                               const __half* __restrict__ idx_k_scale,
+                                               float* __restrict__ scores,
+                                               int pos_start, int score_stride, int idx_heads, float w_scale,
+                                               const int* live) {
+    if (live) pos_start = *live;
+    const int t = blockIdx.y;
+    const int q_pos = pos_start + t;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int j = blockIdx.x * 4 + wid;
+    if (j > q_pos) return;
+
+    const float sc = __half2float(idx_k_scale[j]);
+    const int8_t* k_row = idx_k_q8 + (int64_t)j * 128;
+    const B* q_tok = q_idx + (int64_t)t * idx_heads * 128;
+    const B* w_tok = w_idx + (int64_t)t * idx_heads;
+
+    const float k0 = (float)k_row[lane]      * sc;
+    const float k1 = (float)k_row[lane + 32] * sc;
+    const float k2 = (float)k_row[lane + 64] * sc;
+    const float k3 = (float)k_row[lane + 96] * sc;
+
+    float total = 0.0f;
+    for (int h = 0; h < idx_heads; ++h) {
+        const B* qh = q_tok + h * 128;
+        float dot = float(qh[lane])      * k0
+                  + float(qh[lane + 32]) * k1
+                  + float(qh[lane + 64]) * k2
+                  + float(qh[lane + 96]) * k3;
+#pragma unroll
+        for (int r = 16; r; r >>= 1) dot += __shfl_xor_sync(~0u, dot, r);
+        if (lane == 0) {
+            const float wh = float(w_tok[h]) * w_scale;
+            total = fmaf(wh, fmaxf(0.0f, dot), total);
+        }
+    }
+    if (lane == 0) scores[(int64_t)t * score_stride + j] = total;
+}
+
+inline void dsa_indexer_scores_q8(const B* q_idx, const B* w_idx,
+                                  const int8_t* idx_k_q8, const __half* idx_k_scale,
+                                  float* scores, int pos_start, int T, int score_stride,
+                                  int idx_heads, float w_scale, cudaStream_t stream, const int* live = nullptr) {
+    dim3 grid((score_stride + 3) / 4, T);
+    k_dsa_indexer_scores_q8<<<grid, 128, 0, stream>>>(
+        q_idx, w_idx, idx_k_q8, idx_k_scale, scores, pos_start, score_stride, idx_heads, w_scale, live);
+}
+
 } // namespace strata::nemochonk::sm86::tq4

@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_config.hpp - NemoChonk (Mistral Large 5 Nano) configuration and 72-sublayer -> 40-block spec.
 #pragma once
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -109,6 +110,252 @@ struct NcConfig {
     int gdp_o_dim() const { return gdp_n_v_heads * gdp_v_head_dim; }
     int gdp_conv_dim() const { return gdp_q_dim() + gdp_k_dim() + gdp_v_dim(); }
     int num_blocks() const { return (int)blocks.size(); }
+};
+
+// Phase 2 runtime optimization configs (all CLI-toggleable, default off for bit-exact reversibility)
+struct EvictConfig {
+    bool adaptive_k = false;       // --evict-adaptive-k: MoE cost-aware adaptive verification length (arXiv:2605.00342)
+    int  profile_steps = 32;       // --evict-profile-steps N: warmup profiling window for C(k, hit_bucket)
+};
+
+struct SpAcConfig {
+    bool enabled = false;          // --moe-spac: verification-window-coupled MoE cache & dispatch control (arXiv:2603.09983)
+};
+
+struct SpHybriConfig {
+    bool sp_moe = false;           // --sp-moe: 3-way Hot/DMA/CPU split & async overlap (arXiv:2510.10302)
+    bool hybrimoe = false;         // --hybrimoe: token-load-descending GPU/CPU LPT scheduling (arXiv:2504.05897)
+};
+
+enum class PsrMode : uint8_t {
+    Off = 0,
+    Exact = 1,                     // --psr-mode exact: 100% lossless, logical/physical decoupled, <=2 in-flight H2D
+    Steered = 2,                   // --psr-mode steered: opt-in A/B prefetch-steered routing
+};
+
+struct PsrConfig {
+    PsrMode mode = PsrMode::Off;
+    int max_inflight = 2;          // deterministic cap on concurrent H2D prefetches across all layers (<= 2)
+    float steer_weight_cap = 0.04f; // steered-only: max router weight eligible for resident substitution
+};
+
+// Phase 2 Step 5: EAT (Entropy-Driven Early Stopping of Thinking / arXiv:2509.26522)
+struct EatConfig {
+    bool  enabled = false;         // --eat-enable
+    float var_thresh = 0.05f;      // --eat-var-thresh: stop thinking when EMA variance of H_t < thresh
+    int   min_think_tokens = 128;  // --eat-min-think-tokens: minimum thinking tokens before probing
+    float ema_alpha = 0.50f;       // EMA smoothing factor for H_t mean & variance
+};
+
+// Phase 2B Step 6: CECAR (Cache-Conditional Pruning + ML Eviction / arXiv:2611.20119)
+struct CecarConfig {
+    bool  evict_ml = false;        // --cecar-evict: lossless ML-feature eviction (recency + layer + gate weight + prior)
+    float prune_thresh = 0.0f;     // --cecar-prune-thresh: opt-in skip uncached cold experts with wt < thresh (0.0 = off)
+};
+
+// Phase 2B Step 7: MTI (Sparse Entropy-Triggered CFG / arXiv:2510.13940)
+struct MtiConfig {
+    bool  enabled = false;         // --mti-enable
+    float entropy_thresh = 1.50f;  // --mti-entropy-thresh: fire weak-condition CFG only when H_t > thresh
+    float gamma = 1.35f;           // --mti-gamma: CFG scale weak + gamma*(cond - weak)
+    float max_fire_rate = 0.08f;   // --mti-max-fire-rate: hard throttle <= 8% tokens (speed drop <= 3%)
+};
+
+struct MtiThrottle {
+    MtiConfig cfg{};
+    int total_tokens = 0;
+    int fired_tokens = 0;
+
+    void reset(const MtiConfig& c) {
+        cfg = c;
+        total_tokens = 0;
+        fired_tokens = 0;
+    }
+
+    inline bool should_fire(float entropy_nats) noexcept {
+        ++total_tokens;
+        if (!cfg.enabled || entropy_nats <= cfg.entropy_thresh) return false;
+        // Strictly enforce fire_rate <= max_fire_rate (with min window 12 so token 1 doesn't violate cap)
+        const double max_allowed = (double)cfg.max_fire_rate * (double)std::max(12, total_tokens);
+        if ((double)(fired_tokens + 1) > max_allowed + 1e-9) return false;
+        ++fired_tokens;
+        return true;
+    }
+
+    inline float fire_rate() const noexcept {
+        return total_tokens > 0 ? ((float)fired_tokens / (float)total_tokens) : 0.0f;
+    }
+
+    static inline void blend_cfg_logits(const float* cond, const float* weak, int V, float gamma, float* out) noexcept {
+        for (int i = 0; i < V; ++i) {
+            out[i] = weak[i] + gamma * (cond[i] - weak[i]);
+        }
+    }
+};
+
+// Phase 2B Step 7: LoopBench Internal-State CUSUM Guard (arXiv:2601.05693)
+struct CusumConfig {
+    bool  internal_guard = false;  // --cusum-internal-guard: hidden cos-sim surge + entropy collapse -> [/THINK]
+    float thresh = 6.0f;           // --cusum-thresh: CUSUM alarm threshold S_t >= thresh (raised from 4.0 to avoid cutting normal agent debugging)
+    float cos_mu0 = 0.86f;         // baseline high-similarity knee (catches period 1..8 thinking loops)
+    float ent_mu0 = 0.45f;         // entropy collapse knee (nats)
+    float drift_k = 0.12f;         // slack / drift allowance per step
+    int   min_think_tokens = 256;  // minimum think tokens before guard can trip (avoid premature cut during short tool-retry analysis)
+};
+
+// Phase 3 Step 8: LongCat Sparse Attention (arXiv:2608.01662) + IndexServe K_index (arXiv:2611.41127)
+struct LsaIndexConfig {
+    bool        lsa_enable = false;          // --lsa-enable: Sink + 2-stage coarse/fine distant + SWA
+    int         sink_tokens = 128;           // --lsa-sink-tokens: pinned head sink tokens
+    int         swa_tokens = 512;            // --lsa-swa-tokens: pinned recent SWA tokens
+    int         cli_depth = 1;               // --lsa-cli-depth: Cross-Layer Indexing group size (1=off default, 2=share on MTP verify)
+    std::string idx_k_quant = "bf16";        // --idx-k-quant: bf16 | int8
+    bool        idx_k_host_offload = false;  // --idx-k-host-offload: page-level Host-RAM backing for idx_k
+    int         idx_k_vram_pages = 0;        // --idx-k-vram-pages: optional VRAM hot-page budget when host-offloaded
+    double      min_experts_vram_gib = 0.0;  // --min-experts-vram-gib: hard floor protecting Experts VRAM (e.g. 7.46)
+
+    inline bool idx_k_int8() const noexcept {
+        return idx_k_quant == "int8" || idx_k_quant == "q8" || idx_k_quant == "fp8";
+    }
+};
+
+struct InternalCusumGuard {
+    static constexpr int RING = 8;
+    CusumConfig cfg{};
+    std::vector<float> ring_h[RING];
+    int ring_pos = 0;
+    int ring_filled = 0;
+    std::vector<float> ema_h;
+    float s_stat = 0.0f;
+    float last_cos = 0.0f;
+    float last_ent = 0.0f;
+    int   steps = 0;
+    bool  triggered = false;
+
+    void reset(const CusumConfig& c) {
+        cfg = c;
+        for (int i = 0; i < RING; ++i) ring_h[i].clear();
+        ring_pos = 0;
+        ring_filled = 0;
+        ema_h.clear();
+        s_stat = 0.0f;
+        last_cos = 0.0f;
+        last_ent = 0.0f;
+        steps = 0;
+        triggered = false;
+    }
+
+    static inline float cosine_sim(const float* a, const float* b, size_t n) noexcept {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            dot += (double)a[i] * (double)b[i];
+            na += (double)a[i] * (double)a[i];
+            nb += (double)b[i] * (double)b[i];
+        }
+        const double denom = std::sqrt(na * nb);
+        return (denom > 1e-12) ? (float)(dot / denom) : 0.0f;
+    }
+
+    // Feed normalized hidden state h_t and next-token entropy H_t; returns true iff CUSUM alarm trips.
+    inline bool observe(const float* h_t, size_t dim, float ent_t, int think_toks) {
+        last_ent = ent_t;
+        ++steps;
+        if (ring_filled == 0 || ema_h.size() != dim) {
+            ring_h[0].assign(h_t, h_t + dim);
+            ring_pos = 1;
+            ring_filled = 1;
+            ema_h.assign(h_t, h_t + dim);
+            last_cos = 0.0f;
+            return false;
+        }
+        float max_c = cosine_sim(h_t, ema_h.data(), dim);
+        for (int i = 0; i < ring_filled; ++i) {
+            if (ring_h[i].size() == dim) {
+                max_c = std::max(max_c, cosine_sim(h_t, ring_h[i].data(), dim));
+            }
+        }
+        last_cos = max_c;
+
+        ring_h[ring_pos].assign(h_t, h_t + dim);
+        ring_pos = (ring_pos + 1) % RING;
+        if (ring_filled < RING) ++ring_filled;
+        for (size_t i = 0; i < dim; ++i) {
+            ema_h[i] = 0.85f * ema_h[i] + 0.15f * h_t[i];
+        }
+
+        // CUSUM increment: hidden state cosine surge (lag 1..8 or EMA) + entropy drop lock-in signal
+        const float cos_exc = std::max(0.0f, last_cos - cfg.cos_mu0) * 12.0f;
+        const float ent_exc = std::max(0.0f, cfg.ent_mu0 - ent_t) * 2.5f;
+        const float z = (cos_exc > 0.0f ? (cos_exc + ent_exc) : 0.0f) - cfg.drift_k;
+        s_stat = std::max(0.0f, s_stat + z);
+
+        if (think_toks >= cfg.min_think_tokens && s_stat >= cfg.thresh) {
+            triggered = true;
+            return true;
+        }
+        return false;
+    }
+};
+
+struct EatMonitor {
+    EatConfig cfg{};
+    int   probes = 0;
+    float ema_mean = 0.0f;
+    float ema_var = 1.0f;
+    float last_h = 0.0f;
+    bool  triggered = false;
+
+    void reset(const EatConfig& c) {
+        cfg = c;
+        probes = 0;
+        ema_mean = 0.0f;
+        ema_var = 1.0f;
+        last_h = 0.0f;
+        triggered = false;
+    }
+
+    // Numerically stable 1-token Shannon entropy H = -sum_v p(v) * ln(p(v)) in nats
+    static inline float shannon_entropy_f32(const float* logits, int V) noexcept {
+        if (!logits || V <= 1) return 0.0f;
+        float max_l = logits[0];
+        for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
+        double sum_exp = 0.0;
+        double sum_x_exp = 0.0;
+        for (int i = 0; i < V; ++i) {
+            const double d = (double)(logits[i] - max_l);
+            if (d < -30.0) continue; // exp(-30) < 1e-13 contributes negligible entropy
+            const double e = std::exp(d);
+            sum_exp += e;
+            sum_x_exp += d * e;
+        }
+        if (sum_exp <= 0.0) return 0.0f;
+        const double h = std::log(sum_exp) - (sum_x_exp / sum_exp);
+        return (float)std::max(0.0, h);
+    }
+
+    // Feed a new virtual-</think> entropy probe H_t; returns true iff EAT triggers </think> injection.
+    inline bool observe(float h_t) noexcept {
+        last_h = h_t;
+        ++probes;
+        if (probes == 1) {
+            ema_mean = h_t;
+            ema_var = 1.0f;
+            return false;
+        }
+        const float a = std::clamp(cfg.ema_alpha, 0.05f, 0.95f);
+        const float diff = h_t - ema_mean;
+        ema_mean += a * diff;
+        if (probes == 2) {
+            ema_var = diff * diff;
+        } else {
+            ema_var = (1.0f - a) * (ema_var + a * diff * diff);
+        }
+        if (probes >= 2 && ema_var < cfg.var_thresh) {
+            triggered = true;
+            return true;
+        }
+        return false;
+    }
 };
 
 namespace detail {

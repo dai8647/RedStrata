@@ -192,6 +192,12 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, const int* live = nullptr, int capacity = 0, bool ordered = false);
 
+void nc_dsa_indexer_topk_q8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                            const int8_t* idx_k_q8, const __half* idx_k_scale,
+                            float* score_scratch, int32_t* topk_out,
+                            int pos_start, int T, int idx_heads, int idx_dim, int topk,
+                            cudaStream_t stream, const int* live = nullptr, int capacity = 0, bool ordered = false);
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                       const int32_t* sparse_idx, int topk,
@@ -265,6 +271,10 @@ void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
 // Fast GPU argmax for greedy decoding
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 
+// Fast 4-byte GPU Shannon entropy H = -sum p*ln(p) over FP32 logits (Phase 2B Step 7 MTI/CUSUM)
+// Requires d_scratch >= 96 floats (max_buf[32], sum_e[32], sum_xe[32]).
+void nc_logits_entropy_f32(const float* logits, int V, float* d_scratch, float* d_out_h, cudaStream_t stream);
+
 // ---- Asymmetric Peer Experts Direct Hardware Signaling (PR #7310) ----
 // Copies `n_floats` from peer device `src` into mapped portable host buffer `dst_mapped`,
 // issues `__threadfence_system()`, and atomically publishes `val` to `d_flag_dev` on the last block.
@@ -276,13 +286,23 @@ void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
 // then issues `__threadfence_system()` before subsequent reads of `dst_mapped`.
 void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream);
 
-// ---- Phase 5 & 6 Unit Test Entry Points (HIP Wave32 WMMA MoE, Q6 GEMM & Fused GDP) ----
+// Scalar DSA indexer scores helper (used by fallback path and unit test parity checks).
+void nc_dsa_indexer_scores_scalar(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                  const __nv_bfloat16* idx_k_cache, float* scores,
+                                  int pos_start, int T, int score_stride, int idx_heads,
+                                  float w_scale, cudaStream_t stream);
+
+// ---- Phase 5 & 6 Unit Test Entry Points (compiled only into nc_unit_test via nc_kernel_tests.cu) ----
 bool nc_test_hip_mxfp4_wmma_parity(double& out_cos, double& out_max_abs);
 bool nc_test_hip_qtip3_wmma_parity(double& out_cos, double& out_max_abs);
+bool nc_test_hip_qtip_v2_parity(double& out_cos_hot, double& out_cos_wmma, double& out_max_abs);
 bool nc_test_hip_gdp_fused_parity(double& out_max_abs, bool& out_conv_exact);
 bool nc_test_hip_q6_b32_wmma_parity(double& out_cos, double& out_max_abs);
 bool nc_test_hip_gdp_prefill_and_zero_hist(double& out_prefill_max_abs, double& out_verify_max_abs, double& out_commit_max_abs);
 bool nc_test_hip_v0244_dsa_and_gdp_wave(double& out_gdp_wave_abs, double& out_idx_wmma_abs,
                                         bool& out_topk_par_exact, double& out_mqa_dense_abs, double& out_mqa_sparse_abs);
+bool nc_test_phase3_lsa_and_indexserve(double& out_q8_cos, double& out_q8_topk_overlap,
+                                       bool& out_lsa_bf16_ok, bool& out_lsa_q8_ok, bool& out_lsa_host_ok);
+bool nc_test_phase3_prquant_gpu_gather_gemm(double& out_max_abs);
 
 }  // namespace strata::nemochonk

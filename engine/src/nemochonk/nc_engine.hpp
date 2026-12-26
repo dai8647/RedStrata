@@ -86,6 +86,15 @@ struct NcEngineOpts {
     int suffix_min_match = 3;           // Minimum matching suffix length for SuffixDecoding (>=3)
     bool async_route = false;           // Zero-bubble async GPU pipeline: enqueue split_hot+mixer+shared before route sync
     bool specter_depth = false;         // Specter cost-model online dynamic MTP depth K* & floor
+    EvictConfig evict{};                // Phase 2 Step 1: EVICT MoE cost-aware adaptive verification length
+    SpAcConfig  spac{};                 // Phase 2 Step 2: MoE-SpAc verification-window-coupled cache & dispatch control
+    SpHybriConfig sp_hybri{};           // Phase 2 Step 3: SP-MoE 3-way overlap + HybriMoE descending load scheduling
+    PsrConfig   psr{};                  // Phase 2 Step 4: Prefetch-Steered Routing (exact <=2 in-flight H2D / steered)
+    EatConfig   eat{};                  // Phase 2 Step 5: EAT entropy-driven early thinking termination
+    CecarConfig cecar{};                // Phase 2B Step 6: CECAR ML eviction & cache-conditional pruning
+    MtiConfig   mti{};                  // Phase 2B Step 7: MTI sparse entropy-triggered CFG
+    CusumConfig cusum{};                // Phase 2B Step 7: LoopBench internal-state CUSUM guard
+    LsaIndexConfig lsa{};               // Phase 3 Step 8: LongCat Sparse Attention + IndexServe K_index
     bool fuse_ops = true;               // B-1 fused wide_write_read_rmsnorm + zero-copy mapped add_rmsnorm
     bool apto_steal = false;            // Stage 4 Apto Deque self-adaptive GPU work-stealing on T>=3 & M>=apto_min_cold
     int apto_min_cold = 12;             // Minimum cold experts per layer to trigger GPU slab work-stealing
@@ -93,6 +102,7 @@ struct NcEngineOpts {
     bool quest_pages = false;           // Phase 3 Quest non-eviction page-pruned DSA indexer (64-tok pages, active >8K ctx)
     std::string expert_quant = "mxfp4"; // Phase 4 MoE expert format: mxfp4 (default), qtip3_vram_mxfp4_ram (Hybrid), qtip3
     std::string qtip_sidecar;           // Path to .ncqtip ("NCQTIP01") sidecar file
+    std::string prquant_manifest;       // Phase 3 Step 9: optional PRQuant manifest (JSON or PRQMXFP4 binary; empty=existing path)
     std::string trunk_override;         // Optional compact GGUF path overriding matching trunk tensors (e.g., CHiPS abliteration)
     int prefix_cache_slots = 6;         // --serve Host-RAM hybrid prefix cache slots (0 disables)
     int prefix_cache_max_mb = 2048;     // --serve Host-RAM hybrid prefix cache byte budget (MiB)
@@ -168,6 +178,8 @@ struct NcStateCheckpoint {
     int mtp_pos = 0;
     bool kv_tq4 = false;
     bool quest_pages = false;
+    bool lsa_enable = false;
+    bool idx_k_int8 = false;
 
     struct GdpLayerSnap {
         std::vector<uint16_t> q_conv, k_conv, v_conv;
@@ -180,6 +192,8 @@ struct NcStateCheckpoint {
         std::vector<uint16_t> k_scale, v_scale;
         std::vector<uint16_t> k_cache, v_cache;
         std::vector<uint16_t> idx_k_cache;
+        std::vector<int8_t>   idx_k_q8;
+        std::vector<uint16_t> idx_k_scale;
         std::vector<uint16_t> idx_k_min, idx_k_max;
     };
 
@@ -196,7 +210,8 @@ struct NcStateCheckpoint {
         for (const auto& d : dsa) {
             b += (d.k_q4.size() + d.v_q4.size()) * sizeof(uint32_t);
             b += (d.k_scale.size() + d.v_scale.size() + d.k_cache.size() + d.v_cache.size() +
-                  d.idx_k_cache.size() + d.idx_k_min.size() + d.idx_k_max.size()) * sizeof(uint16_t);
+                  d.idx_k_cache.size() + d.idx_k_scale.size() + d.idx_k_min.size() + d.idx_k_max.size()) * sizeof(uint16_t);
+            b += d.idx_k_q8.size() * sizeof(int8_t);
         }
         return b;
     }
@@ -240,6 +255,16 @@ public:
     // Teacher-forced quality check. Run the actual draft+verify graph,
     // expose its first target distribution, and commit exactly one row.
     bool score_mtp(int token,int depth,std::vector<float>& logits,int& best,std::string& err);
+
+    // Phase 2 Step 5 (EAT): evaluate a virtual probe token (e.g., [/THINK]) for 1 step WITHOUT
+    // mutating KV cache, GDP recurrent states, or MTP state, returning 1-token Shannon entropy H_t.
+    bool probe_virtual_token_entropy(int probe_tok, float& out_entropy, std::string& err);
+
+    // Phase 2B Step 7 (MTI / CUSUM): zero-pass 4-byte GPU entropy of last step logits + optional 6 KiB hidden read.
+    bool read_last_step_entropy_and_hidden(float& out_entropy, std::vector<float>* out_hidden_f32, std::string& err);
+
+    // Phase 2B Step 7 (MTI): 1-step read-only weak-condition CFG pass reusing KV cache (zero KV/GDP mutation).
+    bool eval_mti_cfg_token(int prev_tok, float gamma, NcSampleOpts* sample, int& out_guided_tok, std::string& err);
 
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }

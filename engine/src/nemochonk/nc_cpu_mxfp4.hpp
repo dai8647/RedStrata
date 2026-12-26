@@ -68,6 +68,16 @@ void nc_mxfp4_rows_sparse_multi_avx2_impl(const uint8_t* packed_base, size_t pac
                                           const uint8_t* scale_base, size_t scale_stride,
                                           int nrows, int K, const float* const* x_ptrs,
                                           int cnt, float* out_row_major) noexcept;
+// Phase 3 Step 9: PRQuant C -> C+k input activation gather + single extended MXFP4 GEMM
+void nc_prquant_gather_f32_avx2_impl(const float* src, float* dst, int orig_cols,
+                                     const int32_t* perm_idx, const int32_t* tail_src_idx,
+                                     int tail_k) noexcept;
+void nc_prquant_mxfp4_gemm_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
+                                     const uint8_t* scale_base, size_t scale_stride,
+                                     int nrows, int orig_cols,
+                                     const int32_t* perm_idx, const int32_t* tail_src_idx, int tail_k,
+                                     const float* const* x_ptrs, int cnt,
+                                     float* out_row_major) noexcept;
 #endif
 void nc_qtip_had128_su_cpu(const float* src, const float* su, float* dst, int K) noexcept;
 void nc_qtip_gemv_scalar_ref(const uint32_t* W_trellis, const uint16_t* sv_fp16,

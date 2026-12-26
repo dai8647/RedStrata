@@ -916,9 +916,9 @@ inline bool upload_worklist(const BatchWorklist& wl, DeviceWorkBuf& db, cudaStre
     uw.tok_pairs   = push_ints(wl.tok_pairs);
 
     if (db.h_meta_pinned) {
-        cudaMemcpyAsync(db.d_meta, dst, off * sizeof(int), cudaMemcpyHostToDevice, stream);
+        (void)cudaMemcpyAsync(db.d_meta, dst, off * sizeof(int), cudaMemcpyHostToDevice, stream);
     } else {
-        cudaMemcpy(db.d_meta, dst, off * sizeof(int), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(db.d_meta, dst, off * sizeof(int), cudaMemcpyHostToDevice);
     }
     return true;
 }

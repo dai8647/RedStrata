@@ -176,7 +176,7 @@ struct Fabric {
             if(cudaSetDevice(dev[r]))return false;
             if(direct)for(int j=0;j<4;j++)if(r!=j){
                 auto e=cudaDeviceEnablePeerAccess(ids[j],0);
-                if(e==cudaErrorPeerAccessAlreadyEnabled)cudaGetLastError();
+                if(e==cudaErrorPeerAccessAlreadyEnabled)(void)cudaGetLastError();
                 else if(e!=cudaSuccess)return false;
             }
             size_t bytes=sizeof(Box)+2*max_count*sizeof(float);
@@ -202,9 +202,9 @@ struct Fabric {
     }
     ~Fabric(){
         for(int r=0;r<4;r++)if(inbox[r]){
-            cudaSetDevice(dev[r]);
-            if(state[r])cudaFree(state[r]);
-            if(direct)cudaFree(inbox[r]);else cudaFreeHost(inbox[r]);
+            (void)cudaSetDevice(dev[r]);
+            if(state[r])(void)cudaFree(state[r]);
+            if(direct)(void)cudaFree(inbox[r]);else (void)cudaFreeHost(inbox[r]);
         }
     }
 };

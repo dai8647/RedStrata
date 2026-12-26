@@ -185,8 +185,21 @@ if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-nemochonk)
 endif()
 
-add_executable(nc_unit_test nc_unit_test.cpp)
+if(NEMOCHONK_ENABLE_HIP)
+  set_source_files_properties(nc_kernel_tests.cu PROPERTIES LANGUAGE HIP)
+endif()
+add_executable(nc_unit_test nc_unit_test.cpp nc_kernel_tests.cu)
 target_link_libraries(nc_unit_test PRIVATE nemochonk_core)
+if(NEMOCHONK_ENABLE_HIP)
+  target_compile_options(nc_unit_test PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffast-math>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+  )
+else()
+  target_compile_options(nc_unit_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr>
+  )
+endif()
 if(_nc_target_cuda_archs)
   set_target_properties(nc_unit_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()

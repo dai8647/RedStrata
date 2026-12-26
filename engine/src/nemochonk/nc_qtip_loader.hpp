@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -351,6 +352,333 @@ public:
                 if (!ifs) { err = "Short read loading .ncqtip v2 expert " + std::to_string(e); return false; }
             }
         }
+        return true;
+    }
+};
+
+// ============================================================================
+// Phase 3 Step 9: PRQuant Runtime Input Gather Manifest (arXiv:2609.22106)
+// Loads JSON or compact binary ("PRQMXFP4") manifests emitted by prquant_mxfp4.py
+// describing channel permutation (perm_idx) and tail channel duplication (tail_src_idx)
+// for C -> C+k extended single-GEMM MXFP4 execution.
+// ============================================================================
+struct PrQuantSpec {
+    std::string name;                  // Tensor/layer identifier (e.g. "blk.10.ffn_gate_exps.e42")
+    int orig_cols = 0;                 // C
+    int ext_cols = 0;                  // C + k (multiple of 32 for MXFP4)
+    std::vector<int32_t> perm_idx;     // Optional length C permutation (empty => identity 0..C-1)
+    std::vector<int32_t> tail_src_idx; // Length k source channel indices in [-1, C) (-1 => zero pad)
+
+    int tail_k() const noexcept { return (int)tail_src_idx.size(); }
+
+    bool validate(std::string& err) const {
+        if (orig_cols <= 0) { err = "PRQuant orig_cols must be > 0"; return false; }
+        const int k = (int)tail_src_idx.size();
+        if (ext_cols != orig_cols + k) {
+            err = "PRQuant ext_cols (" + std::to_string(ext_cols) + ") != orig_cols + k (" +
+                  std::to_string(orig_cols + k) + ")";
+            return false;
+        }
+        if ((ext_cols % 32) != 0) {
+            err = "PRQuant ext_cols (" + std::to_string(ext_cols) + ") must be a multiple of 32 for MXFP4";
+            return false;
+        }
+        if (!perm_idx.empty()) {
+            if ((int)perm_idx.size() != orig_cols) {
+                err = "PRQuant perm_idx size mismatch";
+                return false;
+            }
+            for (int32_t idx : perm_idx) {
+                if (idx < 0 || idx >= orig_cols) {
+                    err = "PRQuant perm_idx out of range";
+                    return false;
+                }
+            }
+        }
+        for (int32_t idx : tail_src_idx) {
+            if (idx < -1 || idx >= orig_cols) {
+                err = "PRQuant tail_src_idx out of range";
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+class PrQuantManifest {
+public:
+    std::string path;
+    std::vector<PrQuantSpec> specs;
+    bool loaded = false;
+
+    bool empty() const noexcept { return !loaded || specs.empty(); }
+
+    const PrQuantSpec* find(const std::string& key) const noexcept {
+        for (const auto& s : specs) {
+            if (s.name == key) return &s;
+        }
+        return nullptr;
+    }
+
+    // Write compact binary manifest ("PRQMXFP4", version=1) for fast loading & tests
+    bool save_binary(const std::string& file_path, std::string& err) const {
+        std::ofstream ofs(file_path, std::ios::binary);
+        if (!ofs) { err = "Cannot create PRQuant binary manifest: " + file_path; return false; }
+        const char magic[8] = {'P','R','Q','M','X','F','P','4'};
+        const uint32_t ver = 1u;
+        const uint32_t n = (uint32_t)specs.size();
+        ofs.write(magic, 8);
+        ofs.write(reinterpret_cast<const char*>(&ver), 4);
+        ofs.write(reinterpret_cast<const char*>(&n), 4);
+        for (const auto& s : specs) {
+            const uint32_t nlen = (uint32_t)s.name.size();
+            const uint32_t oc = (uint32_t)s.orig_cols;
+            const uint32_t ec = (uint32_t)s.ext_cols;
+            const uint32_t plen = (uint32_t)s.perm_idx.size();
+            const uint32_t tlen = (uint32_t)s.tail_src_idx.size();
+            ofs.write(reinterpret_cast<const char*>(&nlen), 4);
+            if (nlen) ofs.write(s.name.data(), nlen);
+            ofs.write(reinterpret_cast<const char*>(&oc), 4);
+            ofs.write(reinterpret_cast<const char*>(&ec), 4);
+            ofs.write(reinterpret_cast<const char*>(&plen), 4);
+            ofs.write(reinterpret_cast<const char*>(&tlen), 4);
+            if (plen) ofs.write(reinterpret_cast<const char*>(s.perm_idx.data()), (std::streamsize)(plen * sizeof(int32_t)));
+            if (tlen) ofs.write(reinterpret_cast<const char*>(s.tail_src_idx.data()), (std::streamsize)(tlen * sizeof(int32_t)));
+        }
+        if (!ofs) { err = "Write error saving PRQuant binary manifest"; return false; }
+        return true;
+    }
+
+    bool open(const std::string& file_path, std::string& err) {
+        specs.clear();
+        loaded = false;
+        path = file_path;
+        std::ifstream ifs(file_path, std::ios::binary);
+        if (!ifs) { err = "Cannot open PRQuant manifest: " + file_path; return false; }
+        std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        if (data.size() < 2) { err = "Empty PRQuant manifest: " + file_path; return false; }
+
+        if (data.size() >= 16 && std::memcmp(data.data(), "PRQMXFP4", 8) == 0) {
+            return parse_binary(data, err);
+        }
+        return parse_json(data, err);
+    }
+
+private:
+    bool parse_binary(const std::string& data, std::string& err) {
+        size_t off = 8;
+        auto rd = [&](void* dst, size_t n) -> bool {
+            if (off + n > data.size()) return false;
+            std::memcpy(dst, data.data() + off, n);
+            off += n;
+            return true;
+        };
+        uint32_t ver = 0, n = 0;
+        if (!rd(&ver, 4) || !rd(&n, 4) || ver != 1u) {
+            err = "Unsupported PRQuant binary manifest version";
+            return false;
+        }
+        specs.reserve(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            PrQuantSpec s;
+            uint32_t nlen = 0, oc = 0, ec = 0, plen = 0, tlen = 0;
+            if (!rd(&nlen, 4)) { err = "Truncated PRQuant binary entry name len"; return false; }
+            s.name.resize(nlen);
+            if (nlen && !rd(&s.name[0], nlen)) { err = "Truncated PRQuant binary entry name"; return false; }
+            if (!rd(&oc, 4) || !rd(&ec, 4) || !rd(&plen, 4) || !rd(&tlen, 4)) {
+                err = "Truncated PRQuant binary entry header";
+                return false;
+            }
+            s.orig_cols = (int)oc;
+            s.ext_cols = (int)ec;
+            s.perm_idx.resize(plen);
+            s.tail_src_idx.resize(tlen);
+            if (plen && !rd(s.perm_idx.data(), plen * sizeof(int32_t))) { err = "Truncated perm_idx"; return false; }
+            if (tlen && !rd(s.tail_src_idx.data(), tlen * sizeof(int32_t))) { err = "Truncated tail_src_idx"; return false; }
+            if (!s.validate(err)) return false;
+            specs.push_back(std::move(s));
+        }
+        loaded = true;
+        return true;
+    }
+
+    // Zero-dependency JSON parser for prquant_mxfp4.py output:
+    // Supports either a single spec object {"orig_cols":C,"ext_cols":C+k,"perm_idx":[...],"tail_src_idx":[...]}
+    // or a container {"entries": [ ... ]} / {"layers": [ ... ]} / {"tensors": { "name": { ... } }}.
+    bool parse_json(const std::string& s, std::string& err) {
+        size_t i = 0;
+        auto ws = [&]() {
+            while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+        };
+        auto match = [&](char c) -> bool {
+            ws();
+            if (i < s.size() && s[i] == c) { ++i; return true; }
+            return false;
+        };
+        auto parse_str = [&](std::string& out) -> bool {
+            ws();
+            if (i >= s.size() || s[i] != '"') return false;
+            ++i;
+            out.clear();
+            while (i < s.size() && s[i] != '"') {
+                if (s[i] == '\\' && i + 1 < s.size()) { ++i; }
+                out.push_back(s[i++]);
+            }
+            if (i >= s.size()) return false;
+            ++i;
+            return true;
+        };
+        auto parse_int = [&](int32_t& out) -> bool {
+            ws();
+            size_t st = i;
+            if (i < s.size() && (s[i] == '-' || s[i] == '+')) ++i;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+            if (i == st) return false;
+            out = (int32_t)std::strtol(s.substr(st, i - st).c_str(), nullptr, 10);
+            return true;
+        };
+        auto parse_int_arr = [&](std::vector<int32_t>& arr) -> bool {
+            arr.clear();
+            if (!match('[')) return false;
+            if (match(']')) return true;
+            while (true) {
+                int32_t v = 0;
+                if (!parse_int(v)) return false;
+                arr.push_back(v);
+                if (match(',')) continue;
+                return match(']');
+            }
+        };
+        auto skip_val = [&]() -> bool {
+            ws();
+            if (i >= s.size()) return false;
+            if (s[i] == '"') { std::string tmp; return parse_str(tmp); }
+            if (s[i] == '{' || s[i] == '[') {
+                char op = s[i], cl = (op == '{') ? '}' : ']';
+                int depth = 0;
+                bool ins = false;
+                while (i < s.size()) {
+                    char ch = s[i++];
+                    if (ins) {
+                        if (ch == '\\' && i < s.size()) { ++i; continue; }
+                        if (ch == '"') ins = false;
+                    } else {
+                        if (ch == '"') ins = true;
+                        else if (ch == op) ++depth;
+                        else if (ch == cl && --depth == 0) return true;
+                    }
+                }
+                return false;
+            }
+            while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+                   s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') ++i;
+            return true;
+        };
+
+        auto parse_spec_obj = [&](PrQuantSpec& sp) -> bool {
+            if (!match('{')) return false;
+            if (match('}')) return true;
+            while (true) {
+                std::string k;
+                if (!parse_str(k) || !match(':')) return false;
+                int32_t iv = 0;
+                std::string sv;
+                if ((k == "name" || k == "tensor" || k == "layer") && parse_str(sv)) {
+                    sp.name = sv;
+                } else if ((k == "orig_cols" || k == "C" || k == "in_features") && parse_int(iv)) {
+                    sp.orig_cols = iv;
+                } else if ((k == "ext_cols" || k == "C_ext" || k == "out_cols") && parse_int(iv)) {
+                    sp.ext_cols = iv;
+                } else if (k == "perm_idx" && parse_int_arr(sp.perm_idx)) {
+                } else if (k == "tail_src_idx" && parse_int_arr(sp.tail_src_idx)) {
+                } else {
+                    if (!skip_val()) return false;
+                }
+                if (match(',')) continue;
+                if (!match('}')) return false;
+                if (sp.ext_cols == 0 && sp.orig_cols > 0) {
+                    sp.ext_cols = sp.orig_cols + (int)sp.tail_src_idx.size();
+                }
+                return true;
+            }
+        };
+
+        ws();
+        if (!match('{')) { err = "PRQuant JSON manifest must start with '{'"; return false; }
+        PrQuantSpec root_spec;
+        bool has_root_fields = false;
+        if (!match('}')) {
+            while (true) {
+                std::string k;
+                if (!parse_str(k) || !match(':')) { err = "Malformed PRQuant JSON key"; return false; }
+                ws();
+                if ((k == "entries" || k == "layers" || k == "specs") && i < s.size() && s[i] == '[') {
+                    ++i;
+                    if (!match(']')) {
+                        while (true) {
+                            PrQuantSpec sp;
+                            if (!parse_spec_obj(sp)) { err = "Malformed PRQuant JSON entry"; return false; }
+                            if (!sp.validate(err)) return false;
+                            specs.push_back(std::move(sp));
+                            if (match(',')) continue;
+                            if (!match(']')) { err = "Expected ']' in PRQuant JSON array"; return false; }
+                            break;
+                        }
+                    }
+                } else if (k == "tensors" && i < s.size() && s[i] == '{') {
+                    ++i;
+                    if (!match('}')) {
+                        while (true) {
+                            std::string tname;
+                            if (!parse_str(tname) || !match(':')) { err = "Malformed tensors map"; return false; }
+                            PrQuantSpec sp;
+                            if (!parse_spec_obj(sp)) { err = "Malformed tensor spec"; return false; }
+                            if (sp.name.empty()) sp.name = tname;
+                            if (!sp.validate(err)) return false;
+                            specs.push_back(std::move(sp));
+                            if (match(',')) continue;
+                            if (!match('}')) { err = "Expected '}' in tensors map"; return false; }
+                            break;
+                        }
+                    }
+                } else if (k == "name" || k == "tensor") {
+                    if (!parse_str(root_spec.name)) { err = "Bad string"; return false; }
+                } else if (k == "orig_cols" || k == "C" || k == "in_features") {
+                    int32_t iv = 0;
+                    if (!parse_int(iv)) { err = "Bad orig_cols"; return false; }
+                    root_spec.orig_cols = iv;
+                    has_root_fields = true;
+                } else if (k == "ext_cols" || k == "C_ext") {
+                    int32_t iv = 0;
+                    if (!parse_int(iv)) { err = "Bad ext_cols"; return false; }
+                    root_spec.ext_cols = iv;
+                    has_root_fields = true;
+                } else if (k == "perm_idx") {
+                    if (!parse_int_arr(root_spec.perm_idx)) { err = "Bad perm_idx"; return false; }
+                    has_root_fields = true;
+                } else if (k == "tail_src_idx") {
+                    if (!parse_int_arr(root_spec.tail_src_idx)) { err = "Bad tail_src_idx"; return false; }
+                    has_root_fields = true;
+                } else {
+                    if (!skip_val()) { err = "Failed to skip JSON field " + k; return false; }
+                }
+                if (match(',')) continue;
+                if (!match('}')) { err = "Expected '}' at end of PRQuant JSON"; return false; }
+                break;
+            }
+        }
+        if (specs.empty() && has_root_fields) {
+            if (root_spec.ext_cols == 0 && root_spec.orig_cols > 0) {
+                root_spec.ext_cols = root_spec.orig_cols + (int)root_spec.tail_src_idx.size();
+            }
+            if (!root_spec.validate(err)) return false;
+            specs.push_back(std::move(root_spec));
+        }
+        if (specs.empty()) {
+            err = "PRQuant manifest contains no entries";
+            return false;
+        }
+        loaded = true;
         return true;
     }
 };

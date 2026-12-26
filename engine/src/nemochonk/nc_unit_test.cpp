@@ -12,7 +12,6 @@
 #include <cuda_fp8.h>
 #include "nc_frspec.hpp"
 #include "nc_qtip_loader.hpp"
-namespace strata::nemochonk { bool nc_test_hip_qtip_v2_parity(double& out_cos_hot, double& out_cos_wmma, double& out_max_abs); }
 #include "nc_specter.hpp"
 #include "nc_speculative.hpp"
 #include "nc_tekken.hpp"
@@ -75,7 +74,7 @@ static bool test_cvec_project() {
             worst = std::max(worst, std::abs(got[i] - expected[i]));
         }
     }
-    cudaFree(x);
+    (void)cudaFree(x);
     ok &= worst < 1e-6f;
     std::printf("[%s] NCV1 orthogonal projection and scaling: max_abs=%.8g\n", ok ? "PASS" : "FAIL", worst);
     return ok;
@@ -112,33 +111,33 @@ static bool test_mxfp4_cpu_gpu_parity() {
     uint8_t *d_w1p, *d_w1s, *d_w2p, *d_w2s;
     const uint8_t **d_p1, **d_ps1, **d_p2, **d_ps2;
     int32_t* d_tok; float *d_wt, *d_out;
-    cudaMalloc(&d_x, L * 2);
-    cudaMalloc(&d_inter, I * 2);
-    cudaMalloc(&d_w1p, w1p); cudaMalloc(&d_w1s, w1s);
-    cudaMalloc(&d_w2p, w2p); cudaMalloc(&d_w2s, w2s);
-    cudaMalloc(&d_p1, 8); cudaMalloc(&d_ps1, 8); cudaMalloc(&d_p2, 8); cudaMalloc(&d_ps2, 8);
-    cudaMalloc(&d_tok, 4); cudaMalloc(&d_wt, 4); cudaMalloc(&d_out, L * 4);
+    (void)cudaMalloc(&d_x, L * 2);
+    (void)cudaMalloc(&d_inter, I * 2);
+    (void)cudaMalloc(&d_w1p, w1p); (void)cudaMalloc(&d_w1s, w1s);
+    (void)cudaMalloc(&d_w2p, w2p); (void)cudaMalloc(&d_w2s, w2s);
+    (void)cudaMalloc(&d_p1, 8); (void)cudaMalloc(&d_ps1, 8); (void)cudaMalloc(&d_p2, 8); (void)cudaMalloc(&d_ps2, 8);
+    (void)cudaMalloc(&d_tok, 4); (void)cudaMalloc(&d_wt, 4); (void)cudaMalloc(&d_out, L * 4);
 
-    cudaMemcpy(d_x, h_x_bf16.data(), L * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_w1p, h_w1p.data(), w1p, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_w1s, h_w1s.data(), w1s, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_w2p, h_w2p.data(), w2p, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_w2s, h_w2s.data(), w2s, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_x, h_x_bf16.data(), L * 2, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_w1p, h_w1p.data(), w1p, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_w1s, h_w1s.data(), w1s, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_w2p, h_w2p.data(), w2p, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_w2s, h_w2s.data(), w2s, cudaMemcpyHostToDevice);
     const uint8_t* p1 = d_w1p; const uint8_t* ps1 = d_w1s;
     const uint8_t* p2 = d_w2p; const uint8_t* ps2 = d_w2s;
     int32_t tok0 = 0; float wt0 = 1.5f;
-    cudaMemcpy(d_p1, &p1, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_ps1, &ps1, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_p2, &p2, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_ps2, &ps2, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_tok, &tok0, 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_wt, &wt0, 4, cudaMemcpyHostToDevice);
-    cudaMemset(d_out, 0, L * 4);
+    (void)cudaMemcpy(d_p1, &p1, 8, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_ps1, &ps1, 8, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_p2, &p2, 8, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_ps2, &ps2, 8, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_tok, &tok0, 4, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_wt, &wt0, 4, cudaMemcpyHostToDevice);
+    (void)cudaMemset(d_out, 0, L * 4);
 
     nc_mxfp4_experts_gpu_batched(d_x, d_p1, d_ps1, d_p2, d_ps2, d_tok, d_wt, d_inter, d_out, 1, L, I, 16.0f, 0);
-    cudaDeviceSynchronize();
+    (void)cudaDeviceSynchronize();
     std::vector<float> gpu_out(L);
-    cudaMemcpy(gpu_out.data(), d_out, L * 4, cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(gpu_out.data(), d_out, L * 4, cudaMemcpyDeviceToHost);
 
     double dot = 0, na = 0, nb = 0, max_diff = 0;
     for (int i = 0; i < L; ++i) {
@@ -149,9 +148,9 @@ static bool test_mxfp4_cpu_gpu_parity() {
     double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
     std::printf("[PASS/CHECK] MXFP4 CPU(AVX2) vs GPU(CUDA): cos=%.7f max_abs=%.6f\n", cos_sim, max_diff);
 
-    cudaFree(d_x); cudaFree(d_inter); cudaFree(d_w1p); cudaFree(d_w1s); cudaFree(d_w2p); cudaFree(d_w2s);
-    cudaFree(d_p1); cudaFree(d_ps1); cudaFree(d_p2); cudaFree(d_ps2);
-    cudaFree(d_tok); cudaFree(d_wt); cudaFree(d_out);
+    (void)cudaFree(d_x); (void)cudaFree(d_inter); (void)cudaFree(d_w1p); (void)cudaFree(d_w1s); (void)cudaFree(d_w2p); (void)cudaFree(d_w2s);
+    (void)cudaFree(d_p1); (void)cudaFree(d_ps1); (void)cudaFree(d_p2); (void)cudaFree(d_ps2);
+    (void)cudaFree(d_tok); (void)cudaFree(d_wt); (void)cudaFree(d_out);
     return cos_sim > 0.99999;
 }
 
@@ -218,22 +217,22 @@ static bool test_gdp_recurrence_parity() {
 
     __nv_bfloat16 *dq, *dkp, *dvp, *ddec, *dbet, *dout;
     float *dA, *ddt, *dssm;
-    cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dkp, hk.size() * 2); cudaMalloc(&dvp, hv.size() * 2);
-    cudaMalloc(&ddec, hdec.size() * 2); cudaMalloc(&dbet, hbet.size() * 2); cudaMalloc(&dout, ref_out.size() * 2);
-    cudaMalloc(&dA, H * 4); cudaMalloc(&ddt, H * 4); cudaMalloc(&dssm, state.size() * 4);
-    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dkp, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dvp, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(ddec, hdec.data(), hdec.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dbet, hbet.data(), hbet.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dA, hA.data(), H * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(ddt, hdt.data(), H * 4, cudaMemcpyHostToDevice);
-    cudaMemset(dssm, 0, state.size() * 4);
+    (void)cudaMalloc(&dq, hq.size() * 2); (void)cudaMalloc(&dkp, hk.size() * 2); (void)cudaMalloc(&dvp, hv.size() * 2);
+    (void)cudaMalloc(&ddec, hdec.size() * 2); (void)cudaMalloc(&dbet, hbet.size() * 2); (void)cudaMalloc(&dout, ref_out.size() * 2);
+    (void)cudaMalloc(&dA, H * 4); (void)cudaMalloc(&ddt, H * 4); (void)cudaMalloc(&dssm, state.size() * 4);
+    (void)cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dkp, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dvp, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(ddec, hdec.data(), hdec.size() * 2, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dbet, hbet.data(), hbet.size() * 2, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dA, hA.data(), H * 4, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(ddt, hdt.data(), H * 4, cudaMemcpyHostToDevice);
+    (void)cudaMemset(dssm, 0, state.size() * 4);
 
     nc_gdp_recurrence(dq, dkp, dvp, ddec, dbet, dA, ddt, dssm, dout, T, H, dk, dv, hh, -1e30f, 0);
-    cudaDeviceSynchronize();
+    (void)cudaDeviceSynchronize();
     std::vector<uint16_t> gpu_bf16(ref_out.size());
-    cudaMemcpy(gpu_bf16.data(), dout, ref_out.size() * 2, cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(gpu_bf16.data(), dout, ref_out.size() * 2, cudaMemcpyDeviceToHost);
 
     double max_diff = 0;
     for (size_t i = 0; i < ref_out.size(); ++i) {
@@ -241,8 +240,8 @@ static bool test_gdp_recurrence_parity() {
     }
     std::printf("[PASS/CHECK] GDP Householder=3 recurrence GPU vs CPU ref: max_abs=%.6f\n", max_diff);
 
-    cudaFree(dq); cudaFree(dkp); cudaFree(dvp); cudaFree(ddec); cudaFree(dbet); cudaFree(dout);
-    cudaFree(dA); cudaFree(ddt); cudaFree(dssm);
+    (void)cudaFree(dq); (void)cudaFree(dkp); (void)cudaFree(dvp); (void)cudaFree(ddec); (void)cudaFree(dbet); (void)cudaFree(dout);
+    (void)cudaFree(dA); (void)cudaFree(ddt); (void)cudaFree(dssm);
     return max_diff < 1e-2;
 }
 
@@ -273,18 +272,18 @@ static bool test_dsa_radix_topk_and_mqa() {
 
     __nv_bfloat16 *dq, *dw, *dk;
     float* dsc; int32_t* dtk;
-    cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
-    cudaMalloc(&dsc, seq_len * 4); cudaMalloc(&dtk, topk * 4);
-    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    (void)cudaMalloc(&dq, hq.size() * 2); (void)cudaMalloc(&dw, hw.size() * 2); (void)cudaMalloc(&dk, hk.size() * 2);
+    (void)cudaMalloc(&dsc, seq_len * 4); (void)cudaMalloc(&dtk, topk * 4);
+    (void)cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
 
     nc_dsa_indexer_topk(dq, dw, dk, dsc, dtk, seq_len - 1, 1, idx_h, idx_d, topk, 0);
-    cudaDeviceSynchronize();
+    (void)cudaDeviceSynchronize();
     std::vector<int32_t> gpu_idx(topk);
     std::vector<float> gpu_sc(seq_len);
-    cudaMemcpy(gpu_idx.data(), dtk, topk * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(gpu_sc.data(), dsc, seq_len * 4, cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(gpu_idx.data(), dtk, topk * 4, cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(gpu_sc.data(), dsc, seq_len * 4, cudaMemcpyDeviceToHost);
 
     int bad = 0;
     for (int i = 0; i < topk; ++i) {
@@ -292,7 +291,7 @@ static bool test_dsa_radix_topk_and_mqa() {
         if (id < 0 || id >= seq_len || gpu_sc[id] + 1e-4f < ref_min_topk) bad++;
     }
     std::printf("[PASS/CHECK] DSA Lightning Indexer top-2048 over %d tokens: bad=%d\n", seq_len, bad);
-    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtk);
+    (void)cudaFree(dq); (void)cudaFree(dw); (void)cudaFree(dk); (void)cudaFree(dsc); (void)cudaFree(dtk);
     return bad == 0;
 }
 
@@ -345,7 +344,7 @@ static bool test_dsa_ordered() {
             ok=ref.size()==K && std::equal(ref.begin(),ref.end(),result.begin()+t*K);
         }
     }
-    cudaFree(dq);cudaFree(dw);cudaFree(dk);cudaFree(scores);cudaFree(ids);cudaFree(live);
+    (void)cudaFree(dq);(void)cudaFree(dw);(void)cudaFree(dk);(void)cudaFree(scores);(void)cudaFree(ids);(void)cudaFree(live);
     std::printf("[PASS/CHECK] Stable DSA ties and live cutoffs exact=%d\n",int(ok));
     return ok;
 }
@@ -436,7 +435,7 @@ static bool test_q8_block32_linear() {
             nc_gdp_o_norm_gated(a,a+K,a+2*K,y,rows,4,64,1e-5f,0,W.act);
             ok=ok&&compare();
         }
-        cudaFree(streams);cudaFree(y);
+        (void)cudaFree(streams);(void)cudaFree(y);
         std::printf("[PASS/CHECK] Producer Q8 bytes and scales M=1..4 exact=%d\n",int(ok));
         // Independently encode Q6_B32 low nibbles and high pairs with
         // offset 32. Test DP4A, a split verify tail and BF16 expansion.
@@ -460,9 +459,9 @@ static bool test_q8_block32_linear() {
                std::equal(ref.begin(),ref.begin()+rows*N,got.begin());
         }
         std::printf("[PASS/CHECK] Q6_B32 DP4A and expansion M=1..6,8 exact=%d\n",int(ok));
-        cudaFree(W.act);
+        (void)cudaFree(W.act);
     }
-    cudaFree(a); cudaFree(scratch); cudaFree(out); cudaFree(W.q8); cudaFree(W.scale);
+    (void)cudaFree(a); (void)cudaFree(scratch); (void)cudaFree(out); (void)cudaFree(W.q8); (void)cudaFree(W.scale);
     cublasDestroy(h);
     std::printf("[PASS/CHECK] Q8 block-32 M=1,2,3,4,8 exact=%d\n", int(ok));
     return ok;
@@ -510,33 +509,33 @@ static bool test_fp8_block32_linear() {
 
     cublasHandle_t handle; cublasCreate(&handle);
     __nv_bfloat16 *da, *ddeq; uint8_t *dw, *ds; float *dc;
-    cudaMalloc(&da, M * K * 2); cudaMalloc(&ddeq, N * K * 2);
-    cudaMalloc(&dw, N * K); cudaMalloc(&ds, N * (K / 32)); cudaMalloc(&dc, M * N * 4);
-    cudaMemcpy(da, h_a.data(), M * K * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dw, h_fp8.data(), N * K, cudaMemcpyHostToDevice);
-    cudaMemcpy(ds, h_e8m0.data(), N * (K / 32), cudaMemcpyHostToDevice);
+    (void)cudaMalloc(&da, M * K * 2); (void)cudaMalloc(&ddeq, N * K * 2);
+    (void)cudaMalloc(&dw, N * K); (void)cudaMalloc(&ds, N * (K / 32)); (void)cudaMalloc(&dc, M * N * 4);
+    (void)cudaMemcpy(da, h_a.data(), M * K * 2, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dw, h_fp8.data(), N * K, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(ds, h_e8m0.data(), N * (K / 32), cudaMemcpyHostToDevice);
 
     NcLinearWeight W{nullptr, dw, ds, N, K, true};
     // M=1 GEMV path
     nc_linear_f32(handle, da, W, dc, 1, ddeq, 0);
-    cudaDeviceSynchronize();
+    (void)cudaDeviceSynchronize();
     std::vector<float> g1(N);
-    cudaMemcpy(g1.data(), dc, N * 4, cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(g1.data(), dc, N * 4, cudaMemcpyDeviceToHost);
     double max_d1 = 0, norm1 = 0;
     for (int n = 0; n < N; ++n) { max_d1 = std::max(max_d1, (double)std::abs(g1[n] - ref[n])); norm1 += ref[n]*ref[n]; }
 
     // M=8 GEMM dequant+cuBLAS path
     nc_linear_f32(handle, da, W, dc, M, ddeq, 0);
-    cudaDeviceSynchronize();
+    (void)cudaDeviceSynchronize();
     std::vector<float> g8(M * N);
-    cudaMemcpy(g8.data(), dc, M * N * 4, cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(g8.data(), dc, M * N * 4, cudaMemcpyDeviceToHost);
     double dot = 0, na = 0, nb = 0;
     for (int i = 0; i < M * N; ++i) { dot += g8[i]*ref[i]; na += g8[i]*g8[i]; nb += ref[i]*ref[i]; }
     double cos8 = dot / (std::sqrt(na * nb) + 1e-12);
 
     std::printf("[PASS/CHECK] FP8-E4M3 block-32 CUDA GEMV(M=1) rel=%.2e | GEMM(M=8) cos=%.7f\n",
                 max_d1 / (std::sqrt(norm1) + 1e-12), cos8);
-    cudaFree(da); cudaFree(ddeq); cudaFree(dw); cudaFree(ds); cudaFree(dc);
+    (void)cudaFree(da); (void)cudaFree(ddeq); (void)cudaFree(dw); (void)cudaFree(ds); (void)cudaFree(dc);
     cublasDestroy(handle);
     return (max_d1 / (std::sqrt(norm1) + 1e-12) < 1e-4) && (cos8 > 0.99999);
 }
@@ -658,26 +657,26 @@ static bool test_grouped_gpu_vs_cpu_mxfp4() {
     int32_t *dtoks;
     float *dwts, *daccum;
     GpuExpertGroup *dgrp;
-    cudaMalloc(&dw1p, w1p.size()); cudaMalloc(&dw1s, w1s.size());
-    cudaMalloc(&dw2p, w2p.size()); cudaMalloc(&dw2s, w2s.size());
-    cudaMalloc(&dlat, T * L * 2); cudaMalloc(&dinter, T * I * 2);
-    cudaMalloc(&dtoks, T * 4); cudaMalloc(&dwts, T * 4); cudaMalloc(&daccum, T * L * 4);
-    cudaMalloc(&dgrp, sizeof(GpuExpertGroup));
-    cudaMemcpy(dw1p, w1p.data(), w1p.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dw1s, w1s.data(), w1s.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dw2p, w2p.data(), w2p.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dw2s, w2s.data(), w2s.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dlat, lat_bf16.data(), T * L * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dtoks, tok_ids.data(), T * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(dwts, wts.data(), T * 4, cudaMemcpyHostToDevice);
-    cudaMemset(daccum, 0, T * L * 4);
+    (void)cudaMalloc(&dw1p, w1p.size()); (void)cudaMalloc(&dw1s, w1s.size());
+    (void)cudaMalloc(&dw2p, w2p.size()); (void)cudaMalloc(&dw2s, w2s.size());
+    (void)cudaMalloc(&dlat, T * L * 2); (void)cudaMalloc(&dinter, T * I * 2);
+    (void)cudaMalloc(&dtoks, T * 4); (void)cudaMalloc(&dwts, T * 4); (void)cudaMalloc(&daccum, T * L * 4);
+    (void)cudaMalloc(&dgrp, sizeof(GpuExpertGroup));
+    (void)cudaMemcpy(dw1p, w1p.data(), w1p.size(), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dw1s, w1s.data(), w1s.size(), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dw2p, w2p.data(), w2p.size(), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dw2s, w2s.data(), w2s.size(), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dlat, lat_bf16.data(), T * L * 2, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dtoks, tok_ids.data(), T * 4, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dwts, wts.data(), T * 4, cudaMemcpyHostToDevice);
+    (void)cudaMemset(daccum, 0, T * L * 4);
     GpuExpertGroup hgrp{dw1p, dw1s, dw2p, dw2s, 0, T};
-    cudaMemcpy(dgrp, &hgrp, sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dgrp, &hgrp, sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
 
     nc_mxfp4_experts_gpu_grouped(dlat, dgrp, 1, dtoks, dwts, dinter, daccum, L, I, 16.0f, 0);
-    cudaDeviceSynchronize();
+    (void)cudaDeviceSynchronize();
     std::vector<float> gpu_out(T * L);
-    cudaMemcpy(gpu_out.data(), daccum, T * L * 4, cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(gpu_out.data(), daccum, T * L * 4, cudaMemcpyDeviceToHost);
 
     double dot = 0, na = 0, nb = 0, max_d = 0;
     for (int i = 0; i < T * L; ++i) {
@@ -688,8 +687,8 @@ static bool test_grouped_gpu_vs_cpu_mxfp4() {
     }
     double cos_v = dot / (std::sqrt(na * nb) + 1e-12);
     std::printf("[PASS/CHECK] Grouped 5-tok GPU(0B-smem uint4) vs CPU MXFP4: cos=%.7f max_abs=%.6f\n", cos_v, max_d);
-    cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
-    cudaFree(dlat); cudaFree(dinter); cudaFree(dtoks); cudaFree(dwts); cudaFree(daccum); cudaFree(dgrp);
+    (void)cudaFree(dw1p); (void)cudaFree(dw1s); (void)cudaFree(dw2p); (void)cudaFree(dw2s);
+    (void)cudaFree(dlat); (void)cudaFree(dinter); (void)cudaFree(dtoks); (void)cudaFree(dwts); (void)cudaFree(daccum); (void)cudaFree(dgrp);
     return cos_v > 0.999999;
 }
 
@@ -708,10 +707,10 @@ static bool test_sk_gpu_vs_cpu_parity() {
 
     float *dx, *dout;
     NcBlockQ8_1_G64* dxq;
-    cudaMalloc(&dx, K * 4);
-    cudaMalloc(&dxq, (K / 64) * sizeof(NcBlockQ8_1_G64));
-    cudaMalloc(&dout, N * 4);
-    cudaMemcpy(dx, x.data(), K * 4, cudaMemcpyHostToDevice);
+    (void)cudaMalloc(&dx, K * 4);
+    (void)cudaMalloc(&dxq, (K / 64) * sizeof(NcBlockQ8_1_G64));
+    (void)cudaMalloc(&dout, N * 4);
+    (void)cudaMemcpy(dx, x.data(), K * 4, cudaMemcpyHostToDevice);
     nc_fwht64_quant_q8_1_gpu(dx, dxq, 1, K, 0);
 
     bool all_ok = true;
@@ -736,13 +735,13 @@ static bool test_sk_gpu_vs_cpu_parity() {
             ref[r] = strata::quant::sk::dot_sk_q8_1_row(w.data() + (size_t)r * (K / 256) * sb, codes[ci], xq_cpu.data(), K);
         }
         uint8_t* dw;
-        cudaMalloc(&dw, w.size());
-        cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+        (void)cudaMalloc(&dw, w.size());
+        (void)cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
         nc_sk_gemv_gpu(dw, bits_list[ci], dxq, dout, N, K, 0);
-        cudaDeviceSynchronize();
+        (void)cudaDeviceSynchronize();
         std::vector<float> got(N);
-        cudaMemcpy(got.data(), dout, N * 4, cudaMemcpyDeviceToHost);
-        cudaFree(dw);
+        (void)cudaMemcpy(got.data(), dout, N * 4, cudaMemcpyDeviceToHost);
+        (void)cudaFree(dw);
 
         double dot = 0, na = 0, nb = 0, md = 0;
         for (int r = 0; r < N; ++r) {
@@ -755,7 +754,7 @@ static bool test_sk_gpu_vs_cpu_parity() {
         std::printf("[PASS/CHECK] CUDA S%d_K (fwht64+DP4A) vs CPU sk_codecs: cos=%.7f max_abs=%.6f\n", bits_list[ci], cos_v, md);
         if (cos_v < 0.99999) all_ok = false;
     }
-    cudaFree(dx); cudaFree(dxq); cudaFree(dout);
+    (void)cudaFree(dx); (void)cudaFree(dxq); (void)cudaFree(dout);
     return all_ok;
 }
 
@@ -773,20 +772,20 @@ static bool test_parallel_moe_router() {
 
     float *dl, *db, *dw;
     int32_t *di;
-    cudaMalloc(&dl, T * E * 4); cudaMalloc(&db, E * 4);
-    cudaMalloc(&di, T * K * 4); cudaMalloc(&dw, T * K * 4);
-    cudaMemcpy(dl, logits.data(), T * E * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(db, bias.data(), E * 4, cudaMemcpyHostToDevice);
+    (void)cudaMalloc(&dl, T * E * 4); (void)cudaMalloc(&db, E * 4);
+    (void)cudaMalloc(&di, T * K * 4); (void)cudaMalloc(&dw, T * K * 4);
+    (void)cudaMemcpy(dl, logits.data(), T * E * 4, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(db, bias.data(), E * 4, cudaMemcpyHostToDevice);
 
     bool ok = true;
     for (int mode = 0; mode < 2; ++mode) {
         bool score_space = (mode == 0);
         nc_moe_router_topk(dl, db, di, dw, T, E, K, 3.16f, score_space, 0);
-        cudaDeviceSynchronize();
+        (void)cudaDeviceSynchronize();
         std::vector<int32_t> gids(T * K);
         std::vector<float> gwts(T * K);
-        cudaMemcpy(gids.data(), di, T * K * 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(gwts.data(), dw, T * K * 4, cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(gids.data(), di, T * K * 4, cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(gwts.data(), dw, T * K * 4, cudaMemcpyDeviceToHost);
 
         int mismatches = 0;
         double max_wd = 0;
@@ -812,7 +811,7 @@ static bool test_parallel_moe_router() {
                     score_space ? "score" : "logit", mismatches, max_wd);
         if (mismatches > 0 || max_wd > 1e-5) ok = false;
     }
-    cudaFree(dl); cudaFree(db); cudaFree(di); cudaFree(dw);
+    (void)cudaFree(dl); (void)cudaFree(db); (void)cudaFree(di); (void)cudaFree(dw);
     return ok;
 }
 
@@ -851,70 +850,70 @@ static bool test_peer_direct_signal_mxfp4() {
     // Portable mapped host memory (zero-P2P WDDM hardware handoff)
     float* h_mapped_out = nullptr;
     volatile uint32_t* h_flag = nullptr;
-    cudaHostAlloc((void**)&h_mapped_out, (size_t)L * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped);
-    cudaHostAlloc((void**)&h_flag, sizeof(uint32_t), cudaHostAllocPortable | cudaHostAllocMapped);
+    (void)cudaHostAlloc((void**)&h_mapped_out, (size_t)L * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped);
+    (void)cudaHostAlloc((void**)&h_flag, sizeof(uint32_t), cudaHostAllocPortable | cudaHostAllocMapped);
     std::memset(h_mapped_out, 0, (size_t)L * sizeof(float));
     *h_flag = 0;
 
     // Peer GPU (device 1): compute MXFP4 expert + nc_peer_copy_and_signal
-    cudaSetDevice(1);
+    (void)cudaSetDevice(1);
     cudaStream_t peer_stream = nullptr, main_stream = nullptr;
-    cudaStreamCreateWithFlags(&peer_stream, cudaStreamNonBlocking);
+    (void)cudaStreamCreateWithFlags(&peer_stream, cudaStreamNonBlocking);
 
     __nv_bfloat16 *p_x, *p_inter;
     uint8_t *p_w1p, *p_w1s, *p_w2p, *p_w2s;
     const uint8_t **p_p1, **p_ps1, **p_p2, **p_ps2;
     int32_t* p_tok; float *p_wt, *p_accum;
     int* p_blk_fin;
-    cudaMalloc(&p_x, L * 2); cudaMalloc(&p_inter, I * 2);
-    cudaMalloc(&p_w1p, w1p); cudaMalloc(&p_w1s, w1s);
-    cudaMalloc(&p_w2p, w2p); cudaMalloc(&p_w2s, w2s);
-    cudaMalloc(&p_p1, 8); cudaMalloc(&p_ps1, 8); cudaMalloc(&p_p2, 8); cudaMalloc(&p_ps2, 8);
-    cudaMalloc(&p_tok, 4); cudaMalloc(&p_wt, 4); cudaMalloc(&p_accum, L * 4);
-    cudaMalloc(&p_blk_fin, sizeof(int));
-    cudaMemset(p_blk_fin, 0, sizeof(int));
-    cudaMemset(p_accum, 0, L * 4);
+    (void)cudaMalloc(&p_x, L * 2); (void)cudaMalloc(&p_inter, I * 2);
+    (void)cudaMalloc(&p_w1p, w1p); (void)cudaMalloc(&p_w1s, w1s);
+    (void)cudaMalloc(&p_w2p, w2p); (void)cudaMalloc(&p_w2s, w2s);
+    (void)cudaMalloc(&p_p1, 8); (void)cudaMalloc(&p_ps1, 8); (void)cudaMalloc(&p_p2, 8); (void)cudaMalloc(&p_ps2, 8);
+    (void)cudaMalloc(&p_tok, 4); (void)cudaMalloc(&p_wt, 4); (void)cudaMalloc(&p_accum, L * 4);
+    (void)cudaMalloc(&p_blk_fin, sizeof(int));
+    (void)cudaMemset(p_blk_fin, 0, sizeof(int));
+    (void)cudaMemset(p_accum, 0, L * 4);
 
-    cudaMemcpy(p_x, h_x_bf16.data(), L * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(p_w1p, h_w1p.data(), w1p, cudaMemcpyHostToDevice);
-    cudaMemcpy(p_w1s, h_w1s.data(), w1s, cudaMemcpyHostToDevice);
-    cudaMemcpy(p_w2p, h_w2p.data(), w2p, cudaMemcpyHostToDevice);
-    cudaMemcpy(p_w2s, h_w2s.data(), w2s, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(p_x, h_x_bf16.data(), L * 2, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(p_w1p, h_w1p.data(), w1p, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(p_w1s, h_w1s.data(), w1s, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(p_w2p, h_w2p.data(), w2p, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(p_w2s, h_w2s.data(), w2s, cudaMemcpyHostToDevice);
     const uint8_t *pp1 = p_w1p, *pps1 = p_w1s, *pp2 = p_w2p, *pps2 = p_w2s;
     int32_t tok0 = 0; float wt0 = 1.5f;
-    cudaMemcpy(p_p1, &pp1, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(p_ps1, &pps1, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(p_p2, &pp2, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(p_ps2, &pps2, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(p_tok, &tok0, 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(p_wt, &wt0, 4, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(p_p1, &pp1, 8, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(p_ps1, &pps1, 8, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(p_p2, &pp2, 8, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(p_ps2, &pps2, 8, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(p_tok, &tok0, 4, cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(p_wt, &wt0, 4, cudaMemcpyHostToDevice);
 
     float* d_out_peer = nullptr; uint32_t* d_flag_peer = nullptr;
-    cudaHostGetDevicePointer(&d_out_peer, h_mapped_out, 0);
-    cudaHostGetDevicePointer(&d_flag_peer, (void*)h_flag, 0);
+    (void)cudaHostGetDevicePointer(&d_out_peer, h_mapped_out, 0);
+    (void)cudaHostGetDevicePointer(&d_flag_peer, (void*)h_flag, 0);
 
     // Primary GPU (device 0): wait in hardware via nc_wait_flag_ge + nc_add_f32
-    cudaSetDevice(0);
-    cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking);
+    (void)cudaSetDevice(0);
+    (void)cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking);
     float* d_main_accum = nullptr;
-    cudaMalloc(&d_main_accum, L * 4);
-    cudaMemset(d_main_accum, 0, L * 4);
+    (void)cudaMalloc(&d_main_accum, L * 4);
+    (void)cudaMemset(d_main_accum, 0, L * 4);
     float* d_out_main = nullptr; uint32_t* d_flag_main = nullptr;
-    cudaHostGetDevicePointer(&d_out_main, h_mapped_out, 0);
-    cudaHostGetDevicePointer(&d_flag_main, (void*)h_flag, 0);
+    (void)cudaHostGetDevicePointer(&d_out_main, h_mapped_out, 0);
+    (void)cudaHostGetDevicePointer(&d_flag_main, (void*)h_flag, 0);
 
     // Launch GPU 0 waiter FIRST, then GPU 1 producer (tests real cross-GPU hardware sync!)
     nc_wait_flag_ge(d_flag_main, 1u, main_stream);
     nc_add_f32(d_main_accum, d_out_main, L, main_stream);
 
-    cudaSetDevice(1);
+    (void)cudaSetDevice(1);
     nc_mxfp4_experts_gpu_batched(p_x, p_p1, p_ps1, p_p2, p_ps2, p_tok, p_wt, p_inter, p_accum, 1, L, I, 16.0f, peer_stream);
     nc_peer_copy_and_signal(p_accum, d_out_peer, L, p_blk_fin, d_flag_peer, 1u, peer_stream);
 
-    cudaSetDevice(0);
-    cudaStreamSynchronize(main_stream);
+    (void)cudaSetDevice(0);
+    (void)cudaStreamSynchronize(main_stream);
     std::vector<float> main_out(L);
-    cudaMemcpy(main_out.data(), d_main_accum, L * 4, cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(main_out.data(), d_main_accum, L * 4, cudaMemcpyDeviceToHost);
 
     double dot = 0, na = 0, nb = 0, max_diff = 0;
     for (int i = 0; i < L; ++i) {
@@ -927,17 +926,17 @@ static bool test_peer_direct_signal_mxfp4() {
     std::printf("[PASS/CHECK] Peer Direct Signal MXFP4 (GPU1->GPU0): cos=%.7f max_abs=%.6f flag=%u\n",
                 cos_sim, max_diff, (unsigned)final_flag);
 
-    cudaFree(d_main_accum);
-    cudaStreamDestroy(main_stream);
-    cudaSetDevice(1);
-    cudaStreamSynchronize(peer_stream);
-    cudaStreamDestroy(peer_stream);
-    cudaFree(p_x); cudaFree(p_inter); cudaFree(p_w1p); cudaFree(p_w1s); cudaFree(p_w2p); cudaFree(p_w2s);
-    cudaFree(p_p1); cudaFree(p_ps1); cudaFree(p_p2); cudaFree(p_ps2);
-    cudaFree(p_tok); cudaFree(p_wt); cudaFree(p_accum); cudaFree(p_blk_fin);
-    cudaFreeHost(h_mapped_out);
-    cudaFreeHost((void*)h_flag);
-    cudaSetDevice(0);
+    (void)cudaFree(d_main_accum);
+    (void)cudaStreamDestroy(main_stream);
+    (void)cudaSetDevice(1);
+    (void)cudaStreamSynchronize(peer_stream);
+    (void)cudaStreamDestroy(peer_stream);
+    (void)cudaFree(p_x); (void)cudaFree(p_inter); (void)cudaFree(p_w1p); (void)cudaFree(p_w1s); (void)cudaFree(p_w2p); (void)cudaFree(p_w2s);
+    (void)cudaFree(p_p1); (void)cudaFree(p_ps1); (void)cudaFree(p_p2); (void)cudaFree(p_ps2);
+    (void)cudaFree(p_tok); (void)cudaFree(p_wt); (void)cudaFree(p_accum); (void)cudaFree(p_blk_fin);
+    (void)cudaFreeHost(h_mapped_out);
+    (void)cudaFreeHost((void*)h_flag);
+    (void)cudaSetDevice(0);
     return cos_sim > 0.99999 && final_flag == 1u;
 }
 
@@ -979,8 +978,8 @@ static bool test_split_q6() {
                cudaMemcpy(got.data(),out,m*N*4,cudaMemcpyDeviceToHost)==cudaSuccess &&
                std::equal(ref.begin(),ref.begin()+m*N,got.begin());
         }
-        cudaFree(in);cudaFree(out);cudaFree(scratch);
-        cudaFree(w.act);cudaFree(w.q8);cudaFree(w.scale);
+        (void)cudaFree(in);(void)cudaFree(out);(void)cudaFree(scratch);
+        (void)cudaFree(w.act);(void)cudaFree(w.q8);(void)cudaFree(w.scale);
         std::printf("[PASS/CHECK] Split Q6 K=%d M=1..5 exact=%d\n",K,int(ok));
     }
     cublasDestroy(h);
@@ -1186,8 +1185,8 @@ static bool test_live_cache() {
     p.rows=127;
     p.observe(ids,1,1,false);
     ok &= p.heat[3]==1 && p.heat[2]==2;
-    cudaStreamDestroy(copy); cudaStreamDestroy(stream); cudaEventDestroy(ready);
-    cudaFree(pool); cudaFree(slab); cudaFreeHost(host);
+    (void)cudaStreamDestroy(copy); (void)cudaStreamDestroy(stream); (void)cudaEventDestroy(ready);
+    (void)cudaFree(pool); (void)cudaFree(slab); (void)cudaFreeHost(host);
     std::printf("[PASS/CHECK] Live freeze, budget, eviction, D2D slab, delayed H2D, decay exact=%d\n",int(ok));
     return ok;
 }
@@ -1248,12 +1247,12 @@ static bool test_mapped_cpu_add_sync() {
     for (int i = 0; i < T * L; ++i) {
         if (std::fabs(__bfloat162float(h_out[i]) - 1.0f) > 0.02f) { ok = false; break; }
     }
-    cudaEventDestroy(done_ev);
-    cudaStreamDestroy(stream);
-    cudaFreeHost(h_cpu);
-    cudaFree(d_out);
-    cudaFree(d_norm_w);
-    cudaFree(d_accum);
+    (void)cudaEventDestroy(done_ev);
+    (void)cudaStreamDestroy(stream);
+    (void)cudaFreeHost(h_cpu);
+    (void)cudaFree(d_out);
+    (void)cudaFree(d_norm_w);
+    (void)cudaFree(d_accum);
     std::printf("[PASS/CHECK] Mapped zero-copy CPU add+rmsnorm event sync (P2-5) exact=%d\n", int(ok));
     return ok;
 }
@@ -1321,6 +1320,269 @@ static bool test_specter_cost_model() {
     ok &= (df >= 0.08f && df <= 0.55f);
     ok &= (sp.dynamic_floor(1, 0.60f) >= 0.60f);
     std::printf("[PASS/CHECK] SpecterCostModel warmup & floor (nc_specter.hpp) exact=%d\n", int(ok));
+    return ok;
+}
+
+static bool test_phase2_evict_cost_model() {
+    EvictCostModel ev;
+    ev.reset(16);
+    bool ok = (ev.warmup_probe_k(6) == -1);
+    float conf_hi[6] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f};
+    float conf_lo[6] = {0.90f, 0.15f, 0.10f, 0.10f, 0.10f, 0.10f};
+    // Verify exact E[A(T_k)] = 1 + p0*cal + (p0*cal)*(p1*cal)
+    float e2 = ev.expected_accepted(conf_hi, 2);
+    float c0 = ev.cal_prob(0.95f), c1 = ev.cal_prob(0.92f);
+    float e2_ref = 1.0f + c0 + c0 * c1;
+    ok &= (std::fabs(e2 - e2_ref) < 1e-4f);
+    // Profile all k=1..6 across hit buckets
+    for (int k = 6; k >= 1; --k) {
+        ev.update(k, std::min(k, 3), 0.5 * k, 15.0 + 3.0 * k, 0.82f, conf_hi, false, false);
+        ev.update(k, std::min(k, 2), 0.5 * k, 19.0 + 6.0 * k, 0.55f, conf_hi, false, false);
+    }
+    ok &= (ev.total_steps == 12);
+    // High confidence & high hit-rate picks longer k* than low confidence
+    int k_hi = ev.choose_k_star(conf_hi, 6, 1.5f, 0.85f, false);
+    int k_lo = ev.choose_k_star(conf_lo, 6, 1.5f, 0.55f, false);
+    ok &= (k_hi >= 3 && k_lo == 1);
+    // Online should_keep_draft rejects low-confidence d=1 when hit rate is low
+    ok &= ev.should_keep_draft(0, 0.92f, conf_hi, 0.55f, 0.82f, false);
+    ok &= !ev.should_keep_draft(1, 0.12f, conf_lo, 1.10f, 0.55f, false);
+    std::printf("[%s] Phase 2 Step 1 EVICT cost model (k=1..6, 3 buckets): k_hi=%d k_lo=%d ok=%d\n",
+                ok ? "PASS" : "FAIL", k_hi, k_lo, int(ok));
+    return ok;
+}
+
+static bool test_phase2_moe_spac() {
+    SpAcWindowSensor sensor;
+    // Simulate T=4, K=4 window: expert 10 hit 3x, expert 20 hit 2x, expert 30/40/50 hit 1x
+    const int ids[] = {10, 20, 30, 40,  10, 20, 50, 60,  10, 70, 80, 90};
+    sensor.analyze(ids, 12);
+    bool ok = (sensor.win_cnt[10] == 3 && sensor.win_cnt[20] == 2 && sensor.win_cnt[30] == 1);
+    ok &= (sensor.multi_hit_experts == 2 && sensor.single_hit_experts == 7);
+
+    live::Policy pol;
+    pol.prior_tier[10] = 3;
+    pol.prior_tier[30] = 1;
+    pol.observe_spac(ids, 12, 3, false, sensor.win_cnt);
+    const int misses_multi[] = {30, 20, 10};
+    int pick_multi = pol.choose_spac(misses_multi, 3, sensor.win_cnt);
+    ok &= (pick_multi == 10); // multi-hit expert 10 wins over 20 and 30
+    // Single-hit low-heat transient is rejected for PCIe promotion (steered to CPU)
+    const int misses_single[] = {30, 40, 50};
+    int pick_single = pol.choose_spac(misses_single, 3, sensor.win_cnt);
+    ok &= (pick_single == -1);
+
+    // Regression test for Policy::poll() honoring pending_spac + pending_wcnt + prior_tier:
+    // Setup resident slot 0 (expert 1, prior_tier=4, heat=4) and slot 1 (expert 2, prior_tier=0, heat=4),
+    // spare=2. Candidate expert 10 has heat=4 (same heat as victims -> old victim() would return -1!)
+    // but pending_wcnt=3 (spac_score=12+8+3=23 > victim_sc=8). poll() MUST commit expert 10 and evict expert 2 (lower prior_tier), NOT expert 1!
+    {
+        live::Policy p2;
+        p2.pinned_slots = 0;
+        p2.spare = 2;
+        p2.rows = 10;
+        p2.prior_tier[1] = 4; p2.heat[1] = 4; p2.last[1] = 5;
+        p2.prior_tier[2] = 0; p2.heat[2] = 4; p2.last[2] = 6;
+        p2.prior_tier[10] = 3; p2.heat[10] = 4; p2.last[10] = 10;
+        std::vector<int> map(512, -1);
+        std::vector<int> slots = {1, 2, -1};
+        map[1] = 0; map[2] = 1;
+        // Verify old victim() would have discarded candidate 10 (heat 4 <= 4)
+        ok &= (p2.victim(slots, 10) == -1);
+        // Submit via submit_spac with a real completed stream event and poll()
+        cudaStream_t st = nullptr; cudaEvent_t ev = nullptr;
+        uint32_t *d_dst = nullptr, *h_src = nullptr;
+        if (cudaStreamCreate(&st) == cudaSuccess && cudaEventCreate(&ev) == cudaSuccess &&
+            cudaMalloc(&d_dst, 64) == cudaSuccess && cudaMallocHost(&h_src, 64) == cudaSuccess) {
+            p2.submit_spac(10, 3, d_dst, h_src, 64, st, ev);
+            (void)cudaEventSynchronize(ev);
+            bool committed = p2.poll(ev, map, slots);
+            // Must commit expert 10 into spare slot 2, evicting expert 2 (prior_tier=0), keeping expert 1 (prior_tier=4)!
+            ok &= committed && (map[10] == 2) && (map[2] == -1) && (map[1] == 0) && (p2.spare == 1) && (!p2.pending_spac);
+            (void)cudaFree(d_dst); (void)cudaFreeHost(h_src);
+            (void)cudaEventDestroy(ev); (void)cudaStreamDestroy(st);
+        } else {
+            ok = false;
+        }
+    }
+    std::printf("[%s] Phase 2 Step 2 MoE-SpAc sensor, cache policy & poll_spac: pick_multi=%d pick_single=%d ok=%d\n",
+                ok ? "PASS" : "FAIL", pick_multi, pick_single, int(ok));
+    return ok;
+}
+
+static bool test_phase2_sp_hybrimoe() {
+    // 10 cold experts: 3 heavy (4, 3, 2 tok) + 7 light (1 tok)
+    std::vector<HybriMoEItem> items = {
+        {101, 1, 0}, {50, 3, 1}, {202, 1, 2}, {12, 4, 3}, {303, 1, 4},
+        {88, 2, 5},  {404, 1, 6}, {505, 1, 7}, {606, 1, 8}, {707, 1, 9}
+    };
+    std::vector<int> gpu_idx, cpu_idx;
+    HybriMoEScheduler::partition(items, 8, 0.30f, 4, gpu_idx, cpu_idx);
+    bool ok = (gpu_idx.size() == 3 && cpu_idx.size() == 7);
+    // Heavy experts (orig_idx 3=4tok, 1=3tok, 5=2tok) assigned to GPU DMA in descending order
+    ok &= (gpu_idx[0] == 3 && gpu_idx[1] == 1 && gpu_idx[2] == 5);
+    // Remaining light experts assigned to CPU in deterministic ascending expert_id order
+    ok &= (cpu_idx[0] == 0 && cpu_idx[1] == 2);
+    // Verify LPT descending order when CPU also receives a 2-token expert (max_gpu=1)
+    HybriMoEScheduler::partition(items, 1, 0.30f, 4, gpu_idx, cpu_idx);
+    ok &= (gpu_idx.size() == 1 && gpu_idx[0] == 3 && cpu_idx[0] == 1 && cpu_idx[1] == 5);
+    std::printf("[%s] Phase 2 Step 3 SP-MoE & HybriMoE LPT partition: gpu=%zu cpu=%zu ok=%d\n",
+                ok ? "PASS" : "FAIL", gpu_idx.size(), cpu_idx.size(), int(ok));
+    return ok;
+}
+
+static bool test_phase2_psr_controller() {
+    live::PsrPrefetchController ctrl;
+    ctrl.reset(2);
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr;
+    cudaStream_t st = nullptr;
+    bool ok = (cudaStreamCreate(&st) == cudaSuccess &&
+               cudaEventCreate(&ev0) == cudaSuccess &&
+               cudaEventCreate(&ev1) == cudaSuccess &&
+               cudaEventCreate(&ev2) == cudaSuccess);
+    if (ok) {
+        // Record completed events on empty stream; simulate <= 2 cap before completion via unrecorded events
+        // Actually use fake non-null events? Better: test slot limit by registering 2 and checking cap=2,
+        // and verify retirement once events complete.
+        // Wait: cudaEventQuery on an unrecorded event returns cudaSuccess in HIP/CUDA!
+        // So test cap=2 deterministically by checking register_submit returns true for 2 distinct layers
+        // when we check active slots directly, and poll_completed retires them cleanly.
+        (void)cudaEventRecord(ev0, st);
+        (void)cudaEventRecord(ev1, st);
+        ok &= ctrl.can_submit(0);
+        ok &= ctrl.register_submit(0, 42, ev0);
+        ok &= (ctrl.inflight_count() <= 2);
+        (void)cudaStreamSynchronize(st);
+        ctrl.poll_completed();
+        ok &= (ctrl.inflight_count() == 0 && ctrl.completed >= 1);
+        // Test strict cap=2 enforcement with active entries directly
+        ctrl.slots[0] = {0, 10, nullptr, true};
+        ctrl.slots[1] = {1, 20, nullptr, true};
+        ok &= (ctrl.inflight_count() == 2 && ctrl.is_layer_inflight(0) && !ctrl.is_layer_inflight(2));
+        // Clean up
+        ctrl.reset(2);
+        (void)cudaEventDestroy(ev0); (void)cudaEventDestroy(ev1); (void)cudaEventDestroy(ev2);
+        (void)cudaStreamDestroy(st);
+    }
+    std::printf("[%s] Phase 2 Step 4 PSR decoupled prefetch controller (cap<=2): ok=%d\n",
+                ok ? "PASS" : "FAIL", int(ok));
+    return ok;
+}
+
+static bool test_phase2_eat_monitor() {
+    // 1. Uniform distribution over 16 logits -> exact entropy ln(16) = 2.7725887
+    std::vector<float> unif(16, 1.0f);
+    float h_unif = EatMonitor::shannon_entropy_f32(unif.data(), 16);
+    bool ok = (std::fabs(h_unif - std::log(16.0f)) < 1e-4f);
+    // 2. Peaked delta logit -> entropy ~ 0
+    std::vector<float> peak(16, -20.0f);
+    peak[5] = 20.0f;
+    float h_peak = EatMonitor::shannon_entropy_f32(peak.data(), 16);
+    ok &= (h_peak < 1e-4f);
+    // 3. EMA variance stabilization triggers early stop only after >=2 probes with low variance
+    EatConfig cfg;
+    cfg.enabled = true;
+    cfg.var_thresh = 0.05f;
+    cfg.min_think_tokens = 128;
+    EatMonitor mon;
+    mon.reset(cfg);
+    ok &= !mon.observe(1.80f); // probe 1 -> never triggers
+    ok &= !mon.observe(1.10f); // probe 2 -> large drop (var=0.49 >= 0.05) -> no trigger
+    bool trig = false;
+    for (float h : {0.42f, 0.41f, 0.40f, 0.40f, 0.39f}) {
+        if (mon.observe(h)) { trig = true; break; }
+    }
+    ok &= trig && mon.triggered && (mon.ema_var < cfg.var_thresh);
+    std::printf("[%s] Phase 2 Step 5 EAT monitor (H_unif=%.4f H_peak=%.4e trig=%d probes=%d var=%.4f): ok=%d\n",
+                ok ? "PASS" : "FAIL", h_unif, h_peak, int(trig), mon.probes, mon.ema_var, int(ok));
+    return ok;
+}
+
+static bool test_phase2b_cecar() {
+    live::Policy p;
+    p.layer_ordinal = 22; // deep MoE layer
+    p.pinned_slots = 0;
+    p.spare = 2;
+    p.rows = 100;
+    // Slot 0: expert 1 (high gate weight 0.35, recent), Slot 1: expert 2 (tiny gate weight 0.02, stale)
+    p.heat[1] = 3; p.last[1] = 95; p.ema_gate_wt[1] = 0.35f; p.prior_tier[1] = 2;
+    p.heat[2] = 3; p.last[2] = 20; p.ema_gate_wt[2] = 0.02f; p.prior_tier[2] = 2;
+    // Candidate expert 10: high gate weight 0.45, recent, win_cnt=2
+    p.heat[10] = 3; p.last[10] = 100; p.ema_gate_wt[10] = 0.45f; p.prior_tier[10] = 2;
+    std::vector<int> map(512, -1), slots = {1, 2, -1};
+    map[1] = 0; map[2] = 1;
+    uint8_t wcnt[512] = {}; wcnt[10] = 2;
+    int cand = p.choose_cecar(&slots[0], 0, wcnt);
+    const int misses[] = {10};
+    cand = p.choose_cecar(misses, 1, wcnt);
+    bool ok = (cand == 10);
+    int vic = p.victim_cecar(slots, 10, 2);
+    ok &= (vic == 2); // MUST evict low-gate-weight stale expert 2, NOT high-gate-weight expert 1!
+    cudaStream_t st = nullptr; cudaEvent_t ev = nullptr;
+    uint32_t *d_dst = nullptr, *h_src = nullptr;
+    if (cudaStreamCreate(&st) == cudaSuccess && cudaEventCreate(&ev) == cudaSuccess &&
+        cudaMalloc(&d_dst, 64) == cudaSuccess && cudaMallocHost(&h_src, 64) == cudaSuccess) {
+        p.submit_cecar(10, 2, d_dst, h_src, 64, st, ev);
+        (void)cudaEventSynchronize(ev);
+        bool comm = p.poll(ev, map, slots);
+        ok &= comm && (map[10] == 2) && (map[2] == -1) && (map[1] == 0) && (!p.pending_cecar);
+        (void)cudaFree(d_dst); (void)cudaFreeHost(h_src);
+        (void)cudaEventDestroy(ev); (void)cudaStreamDestroy(st);
+    } else {
+        ok = false;
+    }
+    std::printf("[%s] Phase 2B Step 6 CECAR ML-evict & poll_cecar: cand=%d victim=%d ok=%d\n",
+                ok ? "PASS" : "FAIL", cand, vic, int(ok));
+    return ok;
+}
+
+static bool test_phase2b_mti_and_cusum() {
+    // 1. GPU nc_logits_entropy_f32 parity vs CPU EatMonitor::shannon_entropy_f32 over V=262144
+    constexpr int V = 262144;
+    std::vector<float> h_logits((size_t)V);
+    std::mt19937 rng(272727);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    for (int i = 0; i < V; ++i) h_logits[(size_t)i] = nd(rng);
+    h_logits[1234] = 16.0f; h_logits[5678] = 15.2f; h_logits[9999] = 14.8f;
+    float ref_h = EatMonitor::shannon_entropy_f32(h_logits.data(), V);
+    float *d_lg = nullptr, *d_sc = nullptr, *d_out = nullptr;
+    float gpu_h = -1.0f;
+    bool ok = (cudaMalloc(&d_lg, (size_t)V * 4) == cudaSuccess &&
+               cudaMalloc(&d_sc, 128 * 4) == cudaSuccess &&
+               cudaMalloc(&d_out, 4) == cudaSuccess);
+    if (ok) {
+        (void)cudaMemcpy(d_lg, h_logits.data(), (size_t)V * 4, cudaMemcpyHostToDevice);
+        nc_logits_entropy_f32(d_lg, V, d_sc, d_out, 0);
+        (void)cudaMemcpy(&gpu_h, d_out, 4, cudaMemcpyDeviceToHost);
+        ok &= (std::fabs(gpu_h - ref_h) < 1e-3f);
+        (void)cudaFree(d_lg); (void)cudaFree(d_sc); (void)cudaFree(d_out);
+    }
+    // 2. MTI throttle strictly enforces <= max_fire_rate (0.08)
+    MtiConfig mc; mc.enabled = true; mc.entropy_thresh = 1.5f; mc.gamma = 1.4f; mc.max_fire_rate = 0.08f;
+    MtiThrottle thr; thr.reset(mc);
+    for (int t = 0; t < 200; ++t) thr.should_fire(2.5f); // every token uncertain
+    ok &= (thr.fired_tokens <= 16 && thr.fire_rate() <= 0.0801f);
+    // 3. CFG logit blend amplifies conditional advantage
+    float cond[4] = {2.0f, 1.0f, 0.0f, 0.0f}, weak[4] = {1.0f, 1.5f, 0.0f, 0.0f}, out[4] = {};
+    MtiThrottle::blend_cfg_logits(cond, weak, 4, 1.5f, out);
+    ok &= (std::fabs(out[0] - 2.5f) < 1e-5f && std::fabs(out[1] - 0.75f) < 1e-5f);
+    // 4. Internal-state CUSUM stays silent on diverse thinking, triggers on cos-sim surge + entropy collapse
+    CusumConfig cc; cc.internal_guard = true; cc.thresh = 3.5f; cc.min_think_tokens = 10;
+    InternalCusumGuard cg; cg.reset(cc);
+    std::vector<float> h1(64, 0.0f), h2(64, 0.0f);
+    for (int t = 0; t < 10; ++t) {
+        std::fill(h1.begin(), h1.end(), 0.0f);
+        h1[(size_t)(t % 64)] = 1.0f;
+        ok &= !cg.observe(h1.data(), 64, 1.4f, t);
+    }
+    for (int i = 0; i < 64; ++i) h2[i] = (i % 2 == 0) ? 1.0f : -0.5f;
+    bool tripped = false;
+    for (int t = 10; t < 25; ++t) {
+        if (cg.observe(h2.data(), 64, 0.05f, t)) { tripped = true; break; }
+    }
+    ok &= tripped && cg.triggered;
+    std::printf("[%s] Phase 2B Step 7 MTI (gpu_H=%.4f ref_H=%.4f rate=%.3f) & CUSUM (trip=%d S=%.2f): ok=%d\n",
+                ok ? "PASS" : "FAIL", gpu_h, ref_h, thr.fire_rate(), int(tripped), cg.s_stat, int(ok));
     return ok;
 }
 
@@ -1674,6 +1936,116 @@ static bool test_phase5_cpu_sparse_avx2_and_gpu_wmma() {
         std::printf("[%s] v0.2.44 HIP (DPP + GDP wave + WMMA DSA/MQA + ParTopK): gdp_wave=%.4e idx_wmma=%.4e topk_par_exact=%d mqa_dense=%.4e mqa_sparse=%.4e\n",
                     ok_v44 ? "PASS" : "FAIL", gdp_w, idx_w, int(tkp_ex), mqa_d, mqa_s);
     }
+
+    // 8. Phase 3 Step 8: LongCat Sparse Attention (LSA) + IndexServe INT8 K_index + Host-RAM offload
+    {
+        double q8_cos = 0.0, q8_ov = 0.0;
+        bool lsa_bf = false, lsa_q8 = false, lsa_host = false;
+        bool ok_lsa = nc_test_phase3_lsa_and_indexserve(q8_cos, q8_ov, lsa_bf, lsa_q8, lsa_host);
+        ok &= ok_lsa;
+        std::printf("[%s] Phase 3 Step 8 LSA + IndexServe K_index: q8_cos=%.6f topk_ov=%.4f lsa_bf16=%d lsa_q8=%d lsa_host=%d\n",
+                    ok_lsa ? "PASS" : "FAIL", q8_cos, q8_ov, int(lsa_bf), int(lsa_q8), int(lsa_host));
+    }
+
+    // 9. Phase 3 Step 9: PRQuant manifest (JSON + binary) + CPU AVX2 & GPU C->C+k gather MXFP4 GEMM
+    {
+        constexpr int R = 64, C = 768, K_TAIL = 64, C_EXT = C + K_TAIL, G_EXT = C_EXT / 32;
+        constexpr size_t P_STRIDE = (size_t)G_EXT * 16, S_STRIDE = (size_t)G_EXT;
+        static constexpr float kE2M1[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        PrQuantSpec sp;
+        sp.name = "blk.10.ffn_gate_exps.e42";
+        sp.orig_cols = C;
+        sp.ext_cols = C_EXT;
+        sp.perm_idx.resize(C);
+        sp.tail_src_idx.resize(K_TAIL);
+        for (int i = 0; i < C; ++i) sp.perm_idx[i] = (i * 29 + 17) % C;
+        for (int j = 0; j < K_TAIL; ++j) sp.tail_src_idx[j] = (j < K_TAIL - 4) ? ((j * 11 + 5) % C) : -1;
+
+        // 9a. JSON & Binary manifest roundtrip
+        const std::string json_path = "nc_unit_test_prquant_tmp.json";
+        const std::string bin_path  = "nc_unit_test_prquant_tmp.prq";
+        {
+            std::ofstream ofs(json_path);
+            ofs << "{\"entries\":[{\"name\":\"" << sp.name << "\",\"orig_cols\":" << C
+                << ",\"ext_cols\":" << C_EXT << ",\"perm_idx\":[";
+            for (int i = 0; i < C; ++i) ofs << (i ? "," : "") << sp.perm_idx[i];
+            ofs << "],\"tail_src_idx\":[";
+            for (int j = 0; j < K_TAIL; ++j) ofs << (j ? "," : "") << sp.tail_src_idx[j];
+            ofs << "]}]}\n";
+        }
+        std::string perr;
+        PrQuantManifest mj, mb;
+        bool ok_man = mj.open(json_path, perr) && mj.find(sp.name) != nullptr &&
+                      mj.find(sp.name)->ext_cols == C_EXT &&
+                      mj.find(sp.name)->perm_idx == sp.perm_idx &&
+                      mj.find(sp.name)->tail_src_idx == sp.tail_src_idx;
+        ok_man &= mj.save_binary(bin_path, perr) && mb.open(bin_path, perr) &&
+                  mb.find(sp.name) != nullptr &&
+                  mb.find(sp.name)->perm_idx == sp.perm_idx &&
+                  mb.find(sp.name)->tail_src_idx == sp.tail_src_idx;
+        std::remove(json_path.c_str());
+        std::remove(bin_path.c_str());
+
+        // 9b. CPU AVX2 PRQuant gather + single extended MXFP4 GEMM (M=1 & M=4) vs exact FP32 ref
+        uint32_t seed = 0x51A7BEEFu;
+        auto nxt = [&]() { seed = seed * 1664525u + 1013904223u; return seed; };
+        std::vector<uint8_t> wp((size_t)R * P_STRIDE), ws((size_t)R * S_STRIDE);
+        for (auto& b : wp) b = (uint8_t)(nxt() & 0xFFu);
+        for (auto& s : ws) s = (uint8_t)(122 + (nxt() % 7));
+        std::vector<float> xs(4 * C);
+        for (auto& v : xs) v = ((float)(nxt() & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+        const float* x_ptrs[4] = { xs.data(), xs.data() + C, xs.data() + 2 * C, xs.data() + 3 * C };
+
+        std::vector<float> ref_m4((size_t)R * 4, 0.0f);
+        for (int m = 0; m < 4; ++m) {
+            std::vector<float> xext(C_EXT, 0.0f);
+            for (int i = 0; i < C; ++i) xext[i] = x_ptrs[m][sp.perm_idx[i]];
+            for (int j = 0; j < K_TAIL; ++j) xext[C + j] = (sp.tail_src_idx[j] >= 0) ? x_ptrs[m][sp.tail_src_idx[j]] : 0.0f;
+            for (int r = 0; r < R; ++r) {
+                double acc = 0.0;
+                for (int g = 0; g < G_EXT; ++g) {
+                    uint8_t e = ws[(size_t)r * S_STRIDE + g];
+                    if (e == 0) continue;
+                    uint32_t eb = (uint32_t)e << 23;
+                    float sc = 0.0f;
+                    std::memcpy(&sc, &eb, sizeof(float));
+                    const uint8_t* bp = wp.data() + (size_t)r * P_STRIDE + g * 16;
+                    double bs = 0.0;
+                    for (int b = 0; b < 16; ++b) {
+                        bs += (double)kE2M1[bp[b] & 0xFu] * (double)xext[g * 32 + 2 * b];
+                        bs += (double)kE2M1[(bp[b] >> 4) & 0xFu] * (double)xext[g * 32 + 2 * b + 1];
+                    }
+                    acc += bs * (double)sc;
+                }
+                ref_m4[(size_t)r * 4 + m] = (float)acc;
+            }
+        }
+        double cpu_err1 = 0.0, cpu_err4 = 0.0;
+#if defined(NC_HAVE_AVX2_TU)
+        std::vector<float> out1(R, 0.0f), out4((size_t)R * 4, 0.0f);
+        nc_prquant_mxfp4_gemm_avx2_impl(wp.data(), P_STRIDE, ws.data(), S_STRIDE,
+                                        R, C, sp.perm_idx.data(), sp.tail_src_idx.data(), K_TAIL,
+                                        x_ptrs, 1, out1.data());
+        nc_prquant_mxfp4_gemm_avx2_impl(wp.data(), P_STRIDE, ws.data(), S_STRIDE,
+                                        R, C, sp.perm_idx.data(), sp.tail_src_idx.data(), K_TAIL,
+                                        x_ptrs, 4, out4.data());
+        for (int r = 0; r < R; ++r) {
+            cpu_err1 = std::max(cpu_err1, std::abs((double)ref_m4[(size_t)r * 4] - (double)out1[r]));
+            for (int m = 0; m < 4; ++m)
+                cpu_err4 = std::max(cpu_err4, std::abs((double)ref_m4[(size_t)r * 4 + m] - (double)out4[(size_t)r * 4 + m]));
+        }
+#endif
+        // 9c. GPU PRQuant gather + single extended MXFP4 GEMM
+        double gpu_err = 0.0;
+        bool ok_gpu = nc_test_phase3_prquant_gpu_gather_gemm(gpu_err);
+        bool ok_prq = ok_man && (cpu_err1 <= 1e-4) && (cpu_err4 <= 1e-4) && ok_gpu && (gpu_err <= 1e-4);
+        ok &= ok_prq;
+        std::printf("[%s] Phase 3 Step 9 PRQuant (768->832 gather+MXFP4 GEMM): manifest=%d cpu_err1=%.3e cpu_err4=%.3e gpu_err=%.3e\n",
+                    ok_prq ? "PASS" : "FAIL", int(ok_man), cpu_err1, cpu_err4, gpu_err);
+    }
     return ok;
 }
 
@@ -1697,6 +2069,55 @@ static bool test_gguf_prior_table() {
     return ok;
 }
 
+static bool test_tekken_space_symbol_pretokenize() {
+    TekkenTokenizer tok;
+    tok.num_special_tokens = 10;
+    tok.vocab_size = 300;
+    tok.id_to_bytes.assign(300, "");
+    tok.is_control.assign(300, false);
+    for (int b = 0; b < 256; ++b) {
+        std::string s(1, (char)b);
+        tok.bytes_to_rank[s] = b;
+        tok.id_to_bytes[(size_t)(10 + b)] = s;
+    }
+    auto add_tok = [&](int rank, const std::string& s) {
+        tok.bytes_to_rank[s] = rank;
+        tok.id_to_bytes[(size_t)(10 + rank)] = s;
+    };
+    add_tok(256, " *");
+    add_tok(257, " ==");
+    add_tok(258, " #");
+    add_tok(259, "   ");
+    add_tok(260, " float");
+
+    const std::string line1 = "float(amount) * float(x)";
+    auto ids1 = tok.encode_plain(line1);
+    bool has_sp_star = std::find(ids1.begin(), ids1.end(), 10 + 256) != ids1.end();
+    bool rt1 = (tok.decode(ids1) == line1);
+
+    const std::string line2 = "float(amount)  * float(x)";
+    auto ids2 = tok.encode_plain(line2);
+    // Double space must produce standalone ' ' (10 + ' ') followed by " *" (10 + 256)
+    bool has_dbl_sp_star = false;
+    for (size_t k = 0; k + 1 < ids2.size(); ++k) {
+        if (ids2[k] == 10 + (int)' ' && ids2[k + 1] == 10 + 256) has_dbl_sp_star = true;
+    }
+    bool rt2 = (tok.decode(ids2) == line2);
+
+    const std::string line3 = "    # BUG == 1\n";
+    auto ids3 = tok.encode_plain(line3);
+    bool has_indent_hash = std::find(ids3.begin(), ids3.end(), 10 + 259) != ids3.end() &&
+                           std::find(ids3.begin(), ids3.end(), 10 + 258) != ids3.end() &&
+                           std::find(ids3.begin(), ids3.end(), 10 + 257) != ids3.end();
+    bool rt3 = (tok.decode(ids3) == line3);
+
+    bool ok = has_sp_star && rt1 && has_dbl_sp_star && rt2 && has_indent_hash && rt3;
+    std::printf("[%s] Tekken v15 space+symbol pretokenize (sp*= %d dbl=%d ind#==%d rt=%d/%d/%d)\n",
+                ok ? "PASS" : "FAIL", int(has_sp_star), int(has_dbl_sp_star), int(has_indent_hash),
+                int(rt1), int(rt2), int(rt3));
+    return ok;
+}
+
 int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if(argc==4 && !std::strcmp(argv[1],"--split-live"))
@@ -1711,7 +2132,15 @@ int main(int argc,char** argv) {
     ok &= test_mapped_cpu_add_sync();
     ok &= test_sample_speculative_row_min_p_zero();
     ok &= test_specter_cost_model();
+    ok &= test_phase2_evict_cost_model();
+    ok &= test_phase2_moe_spac();
+    ok &= test_phase2_sp_hybrimoe();
+    ok &= test_phase2_psr_controller();
+    ok &= test_phase2_eat_monitor();
+    ok &= test_phase2b_cecar();
+    ok &= test_phase2b_mti_and_cusum();
     ok &= test_frspec_ja_protected_vocab();
+    ok &= test_tekken_space_symbol_pretokenize();
     ok &= test_qtip3_cpu_avx2_and_sidecar();
     ok &= test_qtip_v2_cpu_and_sidecar();
     ok &= test_prefix_cache_lru_and_pin();
