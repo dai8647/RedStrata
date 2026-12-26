@@ -33,20 +33,29 @@ struct GdpCommitDesc {
     float*               ssm;         // [24, 64, 128]
 };
 
-inline bool prompt_enabled() {
+enum class PromptScanMode { Wy = 0, Wave = 1, Prompt = 2 };
+
+inline PromptScanMode prompt_scan_mode() {
 #if defined(__HIP_PLATFORM_AMD__)
-    // Phase 6B-1 bench on RX 7800 XT (gfx1101): opt-in only (STRATA_GDP_PREFILL=prompt).
-    // Sequential scan was ~29 ms/layer slower than rocBLAS WY GEMM at T=4096 (stage0 424.5 vs 336.2 ms);
-    // enable STRATA_GDP_PREFILL=prompt when prioritizing 74.8 MiB VRAM recovery over prefill speed.
-    static const bool en = []() {
+    // Strata v0.2.44: register-resident k_gdp_scan_wave enabled on RDNA2/3/3.5/4 (zero rocBLAS, zero 74.8 MiB WY workspace).
+    // Override via STRATA_GDP_PREFILL=wy|0 (rocBLAS WY), wave|1 (k_gdp_scan_wave), prompt|2 (k_gdp_scan_prompt).
+    static const PromptScanMode mode = []() {
         const char* e = std::getenv("STRATA_GDP_PREFILL");
-        if (e && (std::strcmp(e, "prompt") == 0 || std::strcmp(e, "PROMPT") == 0 || e[0] == '1')) return true;
-        return false;
+        if (e && e[0] != '\0') {
+            if (std::strcmp(e, "wy") == 0 || std::strcmp(e, "WY") == 0 || e[0] == '0') return PromptScanMode::Wy;
+            if (std::strcmp(e, "prompt") == 0 || std::strcmp(e, "PROMPT") == 0 || e[0] == '2') return PromptScanMode::Prompt;
+            if (std::strcmp(e, "wave") == 0 || std::strcmp(e, "WAVE") == 0 || e[0] == '1') return PromptScanMode::Wave;
+        }
+        return PromptScanMode::Wave;
     }();
-    return en;
+    return mode;
 #else
-    return false;
+    return PromptScanMode::Wy;
 #endif
+}
+
+inline bool prompt_enabled() {
+    return prompt_scan_mode() != PromptScanMode::Wy;
 }
 
 inline bool zero_hist_enabled() {
@@ -585,18 +594,197 @@ static __global__ void __launch_bounds__(256, 2) k_gdp_commit(
     }
 }
 
+// Register-resident butterfly GDP prompt scan for RDNA2/3/3.5/4 (ported from Strata v0.2.44 ncx_hip_gdp_scan.cuh).
+// Keeps all 32 vectors X = [K 0..23 | Q 0..7] in registers, reduces 32 dot products in 5 butterfly DPP stages,
+// and solves the 24x24 triangular system right-looking via readlane. Zero rocBLAS, zero WY workspace.
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ float rl_f(float v, int lane) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(v), lane));
+#else
+    return __shfl_sync(0xffffffffu, v, lane);
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void bfly_stage(float (&p)[32], int lane) {
+    const bool up = (lane & N) != 0;
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const float mine = up ? p[i + N] : p[i], send = up ? p[i] : p[i + N];
+        p[i] = mine + __shfl_xor_sync(0xffffffffu, send, N);
+    }
+}
+
+__device__ __forceinline__ float bfly32(float (&p)[32], int lane) {
+    bfly_stage<16>(p, lane); bfly_stage<8>(p, lane); bfly_stage<4>(p, lane); bfly_stage<2>(p, lane); bfly_stage<1>(p, lane);
+    return p[0];
+}
+
+__device__ __forceinline__ float mul_nc(float a, float b) {
+    #pragma clang fp contract(off)
+    return a * b;
+}
+
+__device__ __forceinline__ float dot4_f(const float4& a, const float4& b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+static __global__ void __launch_bounds__(128) k_gdp_scan_wave(
+    const __nv_bfloat16* __restrict__ fused, const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out, int T, int H, float decay_lower_bound) {
+    __shared__ __align__(16) float sX[32][128];
+    __shared__ __align__(16) float sG[24][32];
+    const int h = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int dv = blockIdx.y * 8 + wid * 2;
+    const bool is_k = lane < 24;
+    const int tk = is_k ? lane / 3 : lane - 24;
+    const int uk = is_k ? lane - tk * 3 : 0;
+    const int jend = is_k ? lane : 3 * (tk + 1);
+
+    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (size_t)h * 64 * 128);
+    float4 s0 = head_state4[(size_t)dv * 32 + lane];
+    float4 s1 = head_state4[(size_t)(dv + 1) * 32 + lane];
+    const float neg_exp_a = -expf(A_log[h]);
+    const float bias_h = dt_bias[h];
+    const float q_scale = rsqrtf(128.0f);
+
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const int tc = min(8, T - t0);
+        const bool live = tk < tc;
+        const __nv_bfloat16* row = fused + (size_t)(t0 + (live ? tk : 0)) * FUSED_STRIDE;
+
+        {
+            float4 x[8];
+            float p[32];
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const int k = m * 4 + wid;
+                const bool kk = k < 24;
+                const int tl = kk ? k / 3 : k - 24;
+                x[m] = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (tl < tc) {
+                    const __nv_bfloat16* r = fused + (size_t)(t0 + tl) * FUSED_STRIDE;
+                    x[m] = ld_bf16x4(r + (kk ? K_OFF + (h * 3 + k - tl * 3) * 128 : Q_OFF + h * 128) + lane * 4);
+                }
+                p[m] = dot4_f(x[m], x[m]);
+            }
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const int k = m * 4 + wid;
+                float inv = rsqrtf(wsum32(p[m]) + 1e-6f);
+                if (k >= 24) inv *= q_scale;
+                *reinterpret_cast<float4*>(&sX[k][lane * 4]) = make_float4(x[m].x * inv, x[m].y * inv, x[m].z * inv, x[m].w * inv);
+            }
+        }
+
+        float g_in = 1.0f;
+        if (!is_k && live) {
+            const float d_in = bf2f_u(row[D_OFF + h]) + bias_h;
+            g_in = expf(fmaxf(neg_exp_a * softplus_f(d_in), decay_lower_bound));
+        }
+        float gr[8], ge = 1.0f;
+        #pragma unroll
+        for (int b = 7; b >= 0; --b) {
+            const float gb = rl_f(g_in, 24 + b);
+            gr[b] = b <= tk ? ge : 0.f;
+            ge = b <= tk ? ge * gb : ge;
+        }
+        float beta = 0.f, v0 = 0.f, v1 = 0.f;
+        if (is_k && live) {
+            beta = sigmoid_f(bf2f_u(row[B_OFF + h * 3 + uk]));
+            const __nv_bfloat16* vp = row + V_OFF + (h * 3 + uk) * 64 + dv;
+            v0 = bf2f_u(vp[0]);
+            v1 = bf2f_u(vp[1]);
+        }
+        __syncthreads();
+
+        float4 X[32];
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) X[k] = *reinterpret_cast<const float4*>(&sX[k][lane * 4]);
+        float a0, a1;
+        {
+            float p[32];
+            #pragma unroll
+            for (int k = 0; k < 32; ++k) p[k] = dot4_f(s0, X[k]);
+            a0 = mul_nc(ge, bfly32(p, lane));
+            #pragma unroll
+            for (int k = 0; k < 32; ++k) p[k] = dot4_f(s1, X[k]);
+            a1 = mul_nc(ge, bfly32(p, lane));
+        }
+        #pragma unroll 1
+        for (int j = wid; j < 24; j += 4) {
+            const float4 kj = *reinterpret_cast<const float4*>(&sX[j][lane * 4]);
+            float p[32];
+            #pragma unroll
+            for (int k = 0; k < 32; ++k) p[k] = dot4_f(X[k], kj);
+            const float d = bfly32(p, lane);
+            float g = 0.f;
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) g = (j / 3 == b) ? gr[b] : g;
+            sG[j][lane] = (j < jend && live) ? d * g : 0.f;
+        }
+        __syncthreads();
+
+        float G[24], u0[24], u1[24];
+        #pragma unroll
+        for (int j = 0; j < 24; ++j) G[j] = sG[j][lane];
+        #pragma unroll
+        for (int j = 0; j < 24; ++j) {
+            u0[j] = rl_f(beta * (v0 - a0), j);
+            u1[j] = rl_f(beta * (v1 - a1), j);
+            a0 = fmaf(G[j], u0[j], a0);
+            a1 = fmaf(G[j], u1[j], a1);
+        }
+        if (!is_k && live) {
+            __nv_bfloat16* op = out + ((size_t)(t0 + tk) * H + h) * 64 + dv;
+            op[0] = f2bf_u(a0);
+            op[1] = f2bf_u(a1);
+        }
+
+        const float g_tot = rl_f(ge, 24 + tc - 1);
+        s0.x *= g_tot; s0.y *= g_tot; s0.z *= g_tot; s0.w *= g_tot;
+        s1.x *= g_tot; s1.y *= g_tot; s1.z *= g_tot; s1.w *= g_tot;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const float gb = rl_f(gr[b], 24 + tc - 1);
+            #pragma unroll
+            for (int u = 0; u < 3; ++u) {
+                const int j = b * 3 + u;
+                const float w0 = u0[j] * gb, w1 = u1[j] * gb;
+                const float4 k4 = X[j];
+                s0.x = fmaf(w0, k4.x, s0.x); s0.y = fmaf(w0, k4.y, s0.y); s0.z = fmaf(w0, k4.z, s0.z); s0.w = fmaf(w0, k4.w, s0.w);
+                s1.x = fmaf(w1, k4.x, s1.x); s1.y = fmaf(w1, k4.y, s1.y); s1.z = fmaf(w1, k4.z, s1.z); s1.w = fmaf(w1, k4.w, s1.w);
+            }
+        }
+    }
+    head_state4[(size_t)dv * 32 + lane] = s0;
+    head_state4[(size_t)(dv + 1) * 32 + lane] = s1;
+}
+#endif
+
 inline void launch_gdp_prefill_prompt(
     __nv_bfloat16* d_fused,
     const __nv_bfloat16* q_conv_w, const __nv_bfloat16* k_conv_w, const __nv_bfloat16* v_conv_w,
     const float* A_log, const float* dt_bias, const __nv_bfloat16* o_norm_w,
     __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv, float* ssm,
     __nv_bfloat16* d_o, __nv_bfloat16* d_onorm, __nv_bfloat16* d_halo,
-    int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+    int T, int H, float decay_lower_bound, float eps, cudaStream_t st, int force_wave = -1) {
     const int n_tiles = (T + CONV_BT - 1) / CONV_BT;
     k_gdp_save_halos<<<(QKV_C + 255) / 256, 256, 0, st>>>(d_fused, T, n_tiles, q_conv, k_conv, v_conv, d_halo);
     k_gdp_conv1d_silu_tiled_inplace<<<dim3((QKV_C + 127) / 128, n_tiles), 128, 0, st>>>(
         d_fused, q_conv_w, k_conv_w, v_conv_w, d_halo, T);
-    k_gdp_scan_prompt<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool use_wave = (force_wave >= 0) ? (force_wave != 0) : (prompt_scan_mode() == PromptScanMode::Wave);
+    if (use_wave) {
+        k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+    } else
+#else
+    (void)force_wave;
+#endif
+    {
+        k_gdp_scan_prompt<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+    }
     k_gdp_onorm_gated_strided_exact<<<T * H, 64, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, H, eps);
 }
 

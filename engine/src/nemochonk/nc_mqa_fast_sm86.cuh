@@ -1,5 +1,8 @@
 #pragma once
 #include "nc_kernels.cuh"
+#if defined(__HIP_PLATFORM_AMD__)
+#include "nc_hip_dsa_opt.cuh"
+#endif
 #include <type_traits>
 #include <cuda_fp8.h>
 #include <cfloat>
@@ -263,6 +266,9 @@ inline void nc_mqa_fast_sm86(const __nv_bfloat16 *q, const KV *k, const KV *v, c
     if constexpr (sizeof(KV) == 2) {
         if (T > 6) {
 #if defined(__HIP_PLATFORM_AMD__)
+            if (!live && !fp && hip_dsa::launch_mqa_prefill_hip_wmma(q, k, v, idx, top, out, pos, T, H, D, stream)) {
+                return;
+            }
             split<4, 4>
                 <<<T * H / 4, 128, 0, stream>>>(q, k, v, idx, top, nullptr, nullptr, pos, H, live, out, fp);
 #else

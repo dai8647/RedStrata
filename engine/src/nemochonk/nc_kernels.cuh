@@ -282,5 +282,7 @@ bool nc_test_hip_qtip3_wmma_parity(double& out_cos, double& out_max_abs);
 bool nc_test_hip_gdp_fused_parity(double& out_max_abs, bool& out_conv_exact);
 bool nc_test_hip_q6_b32_wmma_parity(double& out_cos, double& out_max_abs);
 bool nc_test_hip_gdp_prefill_and_zero_hist(double& out_prefill_max_abs, double& out_verify_max_abs, double& out_commit_max_abs);
+bool nc_test_hip_v0244_dsa_and_gdp_wave(double& out_gdp_wave_abs, double& out_idx_wmma_abs,
+                                        bool& out_topk_par_exact, double& out_mqa_dense_abs, double& out_mqa_sparse_abs);
 
 }  // namespace strata::nemochonk

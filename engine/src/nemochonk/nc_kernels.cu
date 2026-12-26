@@ -3,6 +3,7 @@
 #include "nc_dense_lowbit_sm86.cuh"
 #include "nc_hip_wmma_gemm.cuh"
 #include "nc_gdp_prefill_hip.cuh"
+#include "nc_hip_dsa_opt.cuh"
 #include "strata/kernels/dp4a.hpp"
 
 #include <cmath>
@@ -1997,6 +1998,23 @@ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_str
     }
 }
 
+static uint32_t* get_tkp_scratch(size_t& out_words) {
+    static uint32_t* s_buf[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { out_words = 0; return nullptr; }
+    dev &= 15;
+    constexpr size_t kWords = 8 * hip_dsa::TKP_ROW_WORDS;
+    if (!s_buf[dev]) {
+        if (cudaMalloc(&s_buf[dev], kWords * sizeof(uint32_t)) != cudaSuccess) {
+            s_buf[dev] = nullptr;
+            out_words = 0;
+            return nullptr;
+        }
+    }
+    out_words = kWords;
+    return s_buf[dev];
+}
+
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
@@ -2004,9 +2022,29 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          cudaStream_t stream, const int* live, int capacity, bool ordered) {
     int max_kv = live ? capacity : pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
-    dim3 grid((max_kv + 3) / 4, T);
-    k_dsa_indexer_scores<<<grid, 128, 0, stream>>>(
-        q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, live);
+    bool scored = false;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (!live) {
+        scored = hip_dsa::launch_dsa_indexer_scores_hip_wmma(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, idx_dim, w_scale, stream);
+    }
+#endif
+    if (!scored) {
+        dim3 grid((max_kv + 3) / 4, T);
+        k_dsa_indexer_scores<<<grid, 128, 0, stream>>>(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, live);
+    }
+    if (!live && hip_dsa::topk_fast_enabled()) {
+        if (T <= 8 && pos_start >= 4 * hip_dsa::TKP_CHUNK && pos_start >= topk) {
+            size_t sc_words = 0;
+            uint32_t* sc = get_tkp_scratch(sc_words);
+            if (sc && hip_dsa::launch_topk_par(score_scratch, max_kv, topk_out, pos_start, T, topk, sc, sc_words, stream)) {
+                return;
+            }
+        }
+        hip_dsa::k_topk_det_fast<<<T, 256, 0, stream>>>(score_scratch, max_kv, topk_out, pos_start, topk);
+        return;
+    }
     if(ordered && topk==2048){
         k_dsa_stable<<<T,256,0,stream>>>(score_scratch,max_kv,topk_out,pos_start,topk,live);
         return;
@@ -3031,6 +3069,240 @@ bool nc_test_hip_gdp_prefill_and_zero_hist(double& out_prefill_max_abs, double& 
     (void)cudaFree(d_A); (void)cudaFree(d_dt); (void)cudaFree(d_ssm_ref); (void)cudaFree(d_ssm_new);
 
     return (pre_max < 5e-2) && (ver_max < 5e-2) && (com_max < 1e-2);
+#endif
+}
+
+bool nc_test_hip_v0244_dsa_and_gdp_wave(double& out_gdp_wave_abs, double& out_idx_wmma_abs,
+                                        bool& out_topk_par_exact, double& out_mqa_dense_abs, double& out_mqa_sparse_abs) {
+    out_gdp_wave_abs = 0.0; out_idx_wmma_abs = 0.0; out_topk_par_exact = true;
+    out_mqa_dense_abs = 0.0; out_mqa_sparse_abs = 0.0;
+#if !defined(__HIP_PLATFORM_AMD__)
+    return true;
+#else
+    auto bf2f = [](uint16_t b) -> float { uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4); return f; };
+    auto f2bf = [](float f) -> uint16_t {
+        uint32_t u; std::memcpy(&u, &f, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return (uint16_t)(u >> 16);
+    };
+    uint32_t st = 244244244u;
+    auto rnd = [&](float s) -> float {
+        st = st * 1664525u + 1013904223u;
+        return ((float)(st >> 8) * (1.0f / 8388608.0f) - 1.0f) * s;
+    };
+
+    // 1. k_gdp_scan_wave vs reference split6 + conv + recurrence + onorm (T=32)
+    {
+        constexpr int H = 24, Dk = 128, Dv = 64, U = 3, T_pre = 32;
+        constexpr int dq = H * Dk, dk = H * U * Dk, dv = H * U * Dv, dg = H * Dv, dd = H, db = H * U;
+        constexpr int FUSED = hip_gdp_prefill::FUSED_STRIDE;
+        constexpr float dlb = -8.0f, eps = 1e-5f;
+        const size_t ssm_elems = (size_t)H * Dv * Dk;
+
+        std::vector<uint16_t> h_fused((size_t)T_pre * FUSED), h_qw(dq * 4), h_kw(dk * 4), h_vw(dv * 4), h_onw(dg);
+        std::vector<uint16_t> h_qc0(dq * 3), h_kc0(dk * 3), h_vc0(dv * 3);
+        std::vector<float> h_A(H), h_dt(H), h_ssm0(ssm_elems);
+        for (auto& v : h_fused) v = f2bf(rnd(0.4f));
+        for (auto& v : h_qw) v = f2bf(rnd(0.3f));
+        for (auto& v : h_kw) v = f2bf(rnd(0.3f));
+        for (auto& v : h_vw) v = f2bf(rnd(0.3f));
+        for (auto& v : h_onw) v = f2bf(1.0f + rnd(0.2f));
+        for (auto& v : h_A) v = rnd(1.0f) - 1.5f;
+        for (auto& v : h_dt) v = rnd(0.5f);
+        for (auto& v : h_ssm0) v = rnd(0.1f);
+        for (auto& v : h_qc0) v = f2bf(rnd(0.2f));
+        for (auto& v : h_kc0) v = f2bf(rnd(0.2f));
+        for (auto& v : h_vc0) v = f2bf(rnd(0.2f));
+
+        __nv_bfloat16 *d_fused=nullptr, *d_qw=nullptr, *d_kw=nullptr, *d_vw=nullptr, *d_onw=nullptr;
+        __nv_bfloat16 *d_q=nullptr, *d_k=nullptr, *d_v=nullptr, *d_g=nullptr, *d_d=nullptr, *d_b=nullptr;
+        __nv_bfloat16 *d_qc=nullptr, *d_kc=nullptr, *d_vc=nullptr;
+        __nv_bfloat16 *d_qs_ref=nullptr, *d_ks_ref=nullptr, *d_vs_ref=nullptr;
+        __nv_bfloat16 *d_qs_new=nullptr, *d_ks_new=nullptr, *d_vs_new=nullptr;
+        __nv_bfloat16 *d_o_ref=nullptr, *d_on_ref=nullptr, *d_o_new=nullptr, *d_on_new=nullptr, *d_halo=nullptr;
+        float *d_A=nullptr, *d_dt=nullptr, *d_ssm_ref=nullptr, *d_ssm_new=nullptr;
+        auto ab = [](__nv_bfloat16*& p, size_t n) { (void)cudaMalloc(&p, n * 2); };
+        auto af = [](float*& p, size_t n) { (void)cudaMalloc(&p, n * 4); };
+        ab(d_fused, (size_t)T_pre * FUSED); ab(d_qw, dq*4); ab(d_kw, dk*4); ab(d_vw, dv*4); ab(d_onw, dg);
+        ab(d_q, (size_t)T_pre*dq); ab(d_k, (size_t)T_pre*dk); ab(d_v, (size_t)T_pre*dv);
+        ab(d_g, (size_t)T_pre*dg); ab(d_d, (size_t)T_pre*dd); ab(d_b, (size_t)T_pre*db);
+        ab(d_qc, (size_t)T_pre*dq); ab(d_kc, (size_t)T_pre*dk); ab(d_vc, (size_t)T_pre*dv);
+        ab(d_qs_ref, dq*3); ab(d_ks_ref, dk*3); ab(d_vs_ref, dv*3);
+        ab(d_qs_new, dq*3); ab(d_ks_new, dk*3); ab(d_vs_new, dv*3);
+        ab(d_o_ref, (size_t)T_pre*dg); ab(d_on_ref, (size_t)T_pre*dg);
+        ab(d_o_new, (size_t)T_pre*dg); ab(d_on_new, (size_t)T_pre*dg);
+        ab(d_halo, (size_t)3 * hip_gdp_prefill::QKV_C * 2);
+        af(d_A, H); af(d_dt, H); af(d_ssm_ref, ssm_elems); af(d_ssm_new, ssm_elems);
+
+        (void)cudaMemcpy(d_fused, h_fused.data(), h_fused.size()*2, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_qw, h_qw.data(), dq*8, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_kw, h_kw.data(), dk*8, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_vw, h_vw.data(), dv*8, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_onw, h_onw.data(), dg*2, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_A, h_A.data(), H*4, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_dt, h_dt.data(), H*4, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_qs_ref, h_qc0.data(), dq*6, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_ks_ref, h_kc0.data(), dk*6, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_vs_ref, h_vc0.data(), dv*6, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_ssm_ref, h_ssm0.data(), ssm_elems*4, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_qs_new, h_qc0.data(), dq*6, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_ks_new, h_kc0.data(), dk*6, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_vs_new, h_vc0.data(), dv*6, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_ssm_new, h_ssm0.data(), ssm_elems*4, cudaMemcpyHostToDevice);
+
+        nc_split_6_bf16(d_fused, d_q, dq, d_k, dk, d_v, dv, d_g, dg, d_d, dd, d_b, db, T_pre, 0);
+        nc_gdp_conv1d_silu(d_q, d_qc, d_qs_ref, d_qw, T_pre, dq, 0, nullptr);
+        nc_gdp_conv1d_silu(d_k, d_kc, d_ks_ref, d_kw, T_pre, dk, 0, nullptr);
+        nc_gdp_conv1d_silu(d_v, d_vc, d_vs_ref, d_vw, T_pre, dv, 0, nullptr);
+        nc_gdp_recurrence(d_qc, d_kc, d_vc, d_d, d_b, d_A, d_dt, d_ssm_ref, d_o_ref, T_pre, H, Dk, Dv, U, dlb, 0, nullptr, {});
+        nc_gdp_o_norm_gated(d_o_ref, d_g, d_onw, d_on_ref, T_pre, H, Dv, eps, 0);
+
+        hip_gdp_prefill::launch_gdp_prefill_prompt(
+            d_fused, d_qw, d_kw, d_vw, d_A, d_dt, d_onw,
+            d_qs_new, d_ks_new, d_vs_new, d_ssm_new,
+            d_o_new, d_on_new, d_halo, T_pre, H, dlb, eps, 0, 1 /*force_wave*/);
+        (void)cudaDeviceSynchronize();
+
+        std::vector<uint16_t> hr((size_t)T_pre*dg), hn((size_t)T_pre*dg);
+        (void)cudaMemcpy(hr.data(), d_on_ref, hr.size()*2, cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(hn.data(), d_on_new, hn.size()*2, cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < hr.size(); ++i)
+            out_gdp_wave_abs = std::max(out_gdp_wave_abs, std::abs((double)bf2f(hr[i]) - bf2f(hn[i])));
+        std::vector<float> sr(ssm_elems), sn(ssm_elems);
+        (void)cudaMemcpy(sr.data(), d_ssm_ref, ssm_elems*4, cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(sn.data(), d_ssm_new, ssm_elems*4, cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < ssm_elems; ++i)
+            out_gdp_wave_abs = std::max(out_gdp_wave_abs, std::abs((double)sr[i] - sn[i]));
+
+        (void)cudaFree(d_fused); (void)cudaFree(d_qw); (void)cudaFree(d_kw); (void)cudaFree(d_vw); (void)cudaFree(d_onw);
+        (void)cudaFree(d_q); (void)cudaFree(d_k); (void)cudaFree(d_v); (void)cudaFree(d_g); (void)cudaFree(d_d); (void)cudaFree(d_b);
+        (void)cudaFree(d_qc); (void)cudaFree(d_kc); (void)cudaFree(d_vc);
+        (void)cudaFree(d_qs_ref); (void)cudaFree(d_ks_ref); (void)cudaFree(d_vs_ref);
+        (void)cudaFree(d_qs_new); (void)cudaFree(d_ks_new); (void)cudaFree(d_vs_new);
+        (void)cudaFree(d_o_ref); (void)cudaFree(d_on_ref); (void)cudaFree(d_o_new); (void)cudaFree(d_on_new); (void)cudaFree(d_halo);
+        (void)cudaFree(d_A); (void)cudaFree(d_dt); (void)cudaFree(d_ssm_ref); (void)cudaFree(d_ssm_new);
+    }
+
+    // 2. k_dsa_indexer_scores_hip_wmma vs scalar k_dsa_indexer_scores (T=48, pos=200)
+    {
+        constexpr int T = 48, pos = 200, max_kv = pos + T, H = 4, D = 128;
+        const float w_scale = 1.0f / std::sqrt((float)(D * H));
+        std::vector<uint16_t> hq((size_t)T * H * D), hw((size_t)T * H), hk((size_t)max_kv * D);
+        for (auto& v : hq) v = f2bf(rnd(0.5f));
+        for (auto& v : hw) v = f2bf(std::abs(rnd(0.5f)) + 0.05f);
+        for (auto& v : hk) v = f2bf(rnd(0.5f));
+        __nv_bfloat16 *dq=nullptr, *dw=nullptr, *dk=nullptr;
+        float *ds_ref=nullptr, *ds_wmma=nullptr;
+        (void)cudaMalloc(&dq, hq.size()*2); (void)cudaMalloc(&dw, hw.size()*2); (void)cudaMalloc(&dk, hk.size()*2);
+        (void)cudaMalloc(&ds_ref, (size_t)T * max_kv * 4); (void)cudaMalloc(&ds_wmma, (size_t)T * max_kv * 4);
+        (void)cudaMemcpy(dq, hq.data(), hq.size()*2, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dw, hw.data(), hw.size()*2, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dk, hk.data(), hk.size()*2, cudaMemcpyHostToDevice);
+        (void)cudaMemset(ds_ref, 0, (size_t)T * max_kv * 4);
+        (void)cudaMemset(ds_wmma, 0, (size_t)T * max_kv * 4);
+
+        dim3 grid((max_kv + 3) / 4, T);
+        k_dsa_indexer_scores<<<grid, 128, 0, 0>>>(dq, dw, dk, ds_ref, pos, max_kv, H, w_scale, nullptr);
+        bool ok_l = hip_dsa::launch_dsa_indexer_scores_hip_wmma(dq, dw, dk, ds_wmma, pos, T, max_kv, H, D, w_scale, 0);
+        (void)cudaDeviceSynchronize();
+        std::vector<float> sr((size_t)T * max_kv), sw((size_t)T * max_kv);
+        (void)cudaMemcpy(sr.data(), ds_ref, sr.size()*4, cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(sw.data(), ds_wmma, sw.size()*4, cudaMemcpyDeviceToHost);
+        if (!ok_l) out_idx_wmma_abs = 999.0;
+        for (int t = 0; t < T; ++t) {
+            for (int j = 0; j <= pos + t; ++j) {
+                out_idx_wmma_abs = std::max(out_idx_wmma_abs, std::abs((double)sr[(size_t)t * max_kv + j] - sw[(size_t)t * max_kv + j]));
+            }
+        }
+        (void)cudaFree(dq); (void)cudaFree(dw); (void)cudaFree(dk); (void)cudaFree(ds_ref); (void)cudaFree(ds_wmma);
+    }
+
+    // 3. launch_topk_par vs k_topk_det_fast (T=4, pos=20000, topk=2048, with ties -> bit-exact ascending!)
+    {
+        constexpr int T = 4, pos = 20000, stride = pos + T, topk = 2048;
+        std::vector<float> hsc((size_t)T * stride);
+        for (int t = 0; t < T; ++t) {
+            for (int j = 0; j < stride; ++j) {
+                // Deliberately include ties & varied magnitudes
+                hsc[(size_t)t * stride + j] = (t == 2) ? (float)(j % 37) : std::floor(rnd(100.0f) * 8.0f) * 0.125f;
+            }
+        }
+        float* dsc = nullptr;
+        int32_t *d_ref = nullptr, *d_par = nullptr;
+        (void)cudaMalloc(&dsc, hsc.size()*4);
+        (void)cudaMalloc(&d_ref, (size_t)T * topk * 4);
+        (void)cudaMalloc(&d_par, (size_t)T * topk * 4);
+        (void)cudaMemcpy(dsc, hsc.data(), hsc.size()*4, cudaMemcpyHostToDevice);
+        size_t sc_words = 0;
+        uint32_t* tkp_sc = get_tkp_scratch(sc_words);
+        hip_dsa::k_topk_det_fast<<<T, 256, 0, 0>>>(dsc, stride, d_ref, pos, topk);
+        bool ok_p = hip_dsa::launch_topk_par(dsc, stride, d_par, pos, T, topk, tkp_sc, sc_words, 0);
+        (void)cudaDeviceSynchronize();
+        std::vector<int32_t> hr((size_t)T * topk), hp((size_t)T * topk);
+        (void)cudaMemcpy(hr.data(), d_ref, hr.size()*4, cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(hp.data(), d_par, hp.size()*4, cudaMemcpyDeviceToHost);
+        out_topk_par_exact = ok_p && (hr == hp);
+        // Also verify strictly ascending order
+        for (int t = 0; t < T && out_topk_par_exact; ++t) {
+            for (int i = 1; i < topk; ++i) {
+                if (hp[(size_t)t * topk + i] <= hp[(size_t)t * topk + i - 1]) { out_topk_par_exact = false; break; }
+            }
+        }
+        (void)cudaFree(dsc); (void)cudaFree(d_ref); (void)cudaFree(d_par);
+    }
+
+    // 4. k_mqa_prefill_hip_wmma<false> & <true> vs nc_mqa_attention (H=16, D=256, T=16)
+    {
+        constexpr int T = 16, H = 16, D = 256, pos_d = 200, kv_d = pos_d + T;
+        constexpr int topk = 2048, kv_s = 2600;
+        std::vector<uint16_t> hq((size_t)T * H * D), hk((size_t)kv_s * D), hv((size_t)kv_s * D);
+        for (auto& v : hq) v = f2bf(rnd(0.5f));
+        for (auto& v : hk) v = f2bf(rnd(0.5f));
+        for (auto& v : hv) v = f2bf(rnd(0.5f));
+        std::vector<int32_t> hidx((size_t)T * topk);
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < topk; ++i) hidx[(size_t)t * topk + i] = (i * 13 + t * 7) % (kv_s - T + t + 1);
+        }
+        __nv_bfloat16 *dq=nullptr, *dk=nullptr, *dv=nullptr, *do_ref=nullptr, *do_wmma=nullptr;
+        int32_t* didx = nullptr;
+        float *dso = nullptr, *dsml = nullptr;
+        (void)cudaMalloc(&dq, hq.size()*2); (void)cudaMalloc(&dk, hk.size()*2); (void)cudaMalloc(&dv, hv.size()*2);
+        (void)cudaMalloc(&do_ref, hq.size()*2); (void)cudaMalloc(&do_wmma, hq.size()*2);
+        (void)cudaMalloc(&didx, hidx.size()*4);
+        (void)cudaMalloc(&dso, (size_t)T * H * 8 * D * 4); (void)cudaMalloc(&dsml, (size_t)T * H * 8 * 2 * 4);
+        (void)cudaMemcpy(dq, hq.data(), hq.size()*2, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dk, hk.data(), hk.size()*2, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dv, hv.data(), hv.size()*2, cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(didx, hidx.data(), hidx.size()*4, cudaMemcpyHostToDevice);
+
+        // Dense
+        nc_mqa_attention(dq, dk, dv, nullptr, topk, do_ref, dso, dsml, pos_d, T, H, D, 0, nullptr);
+        bool ok_d = hip_dsa::launch_mqa_prefill_hip_wmma(dq, dk, dv, nullptr, 0, do_wmma, pos_d, T, H, D, 0);
+        (void)cudaDeviceSynchronize();
+        std::vector<uint16_t> hr(hq.size()), hw(hq.size());
+        (void)cudaMemcpy(hr.data(), do_ref, hr.size()*2, cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(hw.data(), do_wmma, hw.size()*2, cudaMemcpyDeviceToHost);
+        if (!ok_d) out_mqa_dense_abs = 999.0;
+        for (size_t i = 0; i < hr.size(); ++i)
+            out_mqa_dense_abs = std::max(out_mqa_dense_abs, std::abs((double)bf2f(hr[i]) - bf2f(hw[i])));
+
+        // Sparse
+        nc_mqa_attention(dq, dk, dv, didx, topk, do_ref, dso, dsml, kv_s - T, T, H, D, 0, nullptr);
+        bool ok_s = hip_dsa::launch_mqa_prefill_hip_wmma(dq, dk, dv, didx, topk, do_wmma, kv_s - T, T, H, D, 0);
+        (void)cudaDeviceSynchronize();
+        (void)cudaMemcpy(hr.data(), do_ref, hr.size()*2, cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(hw.data(), do_wmma, hw.size()*2, cudaMemcpyDeviceToHost);
+        if (!ok_s) out_mqa_sparse_abs = 999.0;
+        for (size_t i = 0; i < hr.size(); ++i)
+            out_mqa_sparse_abs = std::max(out_mqa_sparse_abs, std::abs((double)bf2f(hr[i]) - bf2f(hw[i])));
+
+        (void)cudaFree(dq); (void)cudaFree(dk); (void)cudaFree(dv);
+        (void)cudaFree(do_ref); (void)cudaFree(do_wmma); (void)cudaFree(didx);
+        (void)cudaFree(dso); (void)cudaFree(dsml);
+    }
+
+    return (out_gdp_wave_abs < 5e-2) && (out_idx_wmma_abs < 2e-2) && out_topk_par_exact &&
+           (out_mqa_dense_abs < 2e-2) && (out_mqa_sparse_abs < 2e-2);
 #endif
 }
 

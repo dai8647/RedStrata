@@ -1664,6 +1664,16 @@ static bool test_phase5_cpu_sparse_avx2_and_gpu_wmma() {
         std::printf("[%s] Phase 6B HIP GDP Zero-WY Prefill + Zero-Hist Verify/Commit: prefill=%.4e verify=%.4e commit=%.4e\n",
                     ok_6b ? "PASS" : "FAIL", pre_abs, ver_abs, com_abs);
     }
+
+    // 7. Strata v0.2.44 HIP optimizations: RDNA3 DPP, k_gdp_scan_wave, WMMA DSA Indexer, Parallel Top-K, WMMA MQA Prefill
+    {
+        double gdp_w = 0, idx_w = 0, mqa_d = 0, mqa_s = 0;
+        bool tkp_ex = false;
+        bool ok_v44 = nc_test_hip_v0244_dsa_and_gdp_wave(gdp_w, idx_w, tkp_ex, mqa_d, mqa_s);
+        ok &= ok_v44;
+        std::printf("[%s] v0.2.44 HIP (DPP + GDP wave + WMMA DSA/MQA + ParTopK): gdp_wave=%.4e idx_wmma=%.4e topk_par_exact=%d mqa_dense=%.4e mqa_sparse=%.4e\n",
+                    ok_v44 ? "PASS" : "FAIL", gdp_w, idx_w, int(tkp_ex), mqa_d, mqa_s);
+    }
     return ok;
 }
 

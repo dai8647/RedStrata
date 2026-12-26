@@ -190,5 +190,36 @@ __device__ __forceinline__ void __trap() {
 #define __shfl_sync(m, ...)      __shfl_sync(static_cast<unsigned long long>(static_cast<unsigned int>(m)), __VA_ARGS__)
 #define __shfl_down_sync(m, ...) __shfl_down_sync(static_cast<unsigned long long>(static_cast<unsigned int>(m)), __VA_ARGS__)
 #define __shfl_up_sync(m, ...)   __shfl_up_sync(static_cast<unsigned long long>(static_cast<unsigned int>(m)), __VA_ARGS__)
-#define __shfl_xor_sync(m, ...)  __shfl_xor_sync(static_cast<unsigned long long>(static_cast<unsigned int>(m)), __VA_ARGS__)
+
+#ifndef STRATA_HIP_DPP
+#define STRATA_HIP_DPP 1
+#endif
+namespace strata::nc_hip::dpp {
+template <typename T>
+__device__ __forceinline__ T shfl_xor_sync(unsigned long long mask, T value, int k, int width = 32) {
+#if STRATA_HIP_DPP && defined(__HIP_DEVICE_COMPILE__) && ( \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__))
+    if constexpr (sizeof(T) == 4) {
+        if (__builtin_constant_p(k) && __builtin_constant_p(width) && width == 32 &&
+            (k == 1 || k == 2 || k == 4 || k == 8 || k == 16)) {
+            unsigned int u, r;
+            __builtin_memcpy(&u, &value, 4);
+            if (k == 16) r = __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
+            else if (k == 8) r = __builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, false);
+            else if (k == 4) r = __builtin_amdgcn_mov_dpp8(u, 4 | (5 << 3) | (6 << 6) | (7 << 9) | (0 << 12) | (1 << 15) | (2 << 18) | (3 << 21));
+            else if (k == 2) r = __builtin_amdgcn_mov_dpp8(u, 2 | (3 << 3) | (0 << 6) | (1 << 9) | (6 << 12) | (7 << 15) | (4 << 18) | (5 << 21));
+            else r = __builtin_amdgcn_mov_dpp8(u, 1 | (0 << 3) | (3 << 6) | (2 << 9) | (5 << 12) | (4 << 15) | (7 << 18) | (6 << 21));
+            T out;
+            __builtin_memcpy(&out, &r, 4);
+            return out;
+        }
+    }
+#endif
+    return ::__shfl_xor_sync(static_cast<unsigned long long>(static_cast<unsigned int>(mask)), value, k, width);
+}
+} // namespace strata::nc_hip::dpp
+#define __shfl_xor_sync(...) (::strata::nc_hip::dpp::shfl_xor_sync(__VA_ARGS__))
 #endif
