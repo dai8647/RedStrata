@@ -1,0 +1,974 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 55d912cf0..1dc3ecaf7 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -196,6 +196,10 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
+   add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)
+   target_include_directories(conversation_cache_test PRIVATE include)
+   add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
++  add_executable(reasoning_guards_test src/core/reasoning_guards_test.cpp)
++  target_include_directories(reasoning_guards_test PRIVATE include)
++  target_compile_features(reasoning_guards_test PRIVATE cxx_std_20)
++  add_test(NAME reasoning_guards_test COMMAND reasoning_guards_test)
+   # STRATA_PARK_SEGPOOL_MIB: the arena behind the conversation buffers' segments (header-only; a fake OS counts the calls)
+   find_package(Threads REQUIRED)
+   add_executable(conversation_segment_pool_test src/core/conversation_segment_pool_test.cpp)
+diff --git a/engine/include/strata/core/reasoning_guards.hpp b/engine/include/strata/core/reasoning_guards.hpp
+new file mode 100644
+index 000000000..6c2a7d298
+--- /dev/null
++++ b/engine/include/strata/core/reasoning_guards.hpp
+@@ -0,0 +1,255 @@
++// include/strata/core/reasoning_guards.hpp - Internal-State CUSUM Loop Guard (arXiv:2601.05693)
++// and EAT Entropy-Driven Early Stopping of Thinking (arXiv:2509.26522) for Qwen4 / Flash-Next.
++// Header-only, zero hot-loop overhead when disabled (default OFF).
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace strata::core {
++
++struct ReasoningGuardConfig {
++    // Internal-State CUSUM Loop Guard (arXiv:2601.05693)
++    bool cusum_enable = false;       // --cusum-internal-guard
++    float cusum_thresh = 6.0f;       // --cusum-thresh: S_t >= thresh -> inject </think>
++    float cusum_cos_mu0 = 0.86f;     // hidden cosine-similarity knee (period 1..8 loops)
++    float cusum_ent_mu0 = 0.45f;     // next-token Shannon entropy collapse knee (nats)
++    float cusum_drift_k = 0.12f;     // per-step slack / drift allowance
++    int cusum_min_think = 256;       // --cusum-min-think-tokens
++
++    // EAT: Entropy-Driven Early Stopping of Thinking (arXiv:2509.26522)
++    bool eat_enable = false;         // --eat-enable
++    float eat_var_thresh = 0.05f;    // --eat-var-thresh: stop when EMA var of virtual-</think> H_t < thresh
++    int eat_min_think = 128;         // --eat-min-think-tokens
++    float eat_ema_alpha = 0.50f;     // EMA smoothing factor for H_t mean & variance
++
++    // Shared <think> / </think> token IDs (Qwen4 & Qwen3.8-Flash-Next default: 248068 / 248069)
++    int32_t think_start_id = 248068; // --guard-think-ids START END
++    int32_t think_end_id = 248069;
++
++    inline bool any_enabled() const noexcept { return cusum_enable || eat_enable; }
++};
++
++struct InternalCusumGuard {
++    static constexpr int kRing = 8;
++
++    ReasoningGuardConfig cfg{};
++    std::vector<float> ring_h[kRing];
++    int ring_pos = 0;
++    int ring_filled = 0;
++    std::vector<float> ema_h;
++    float s_stat = 0.0f;
++    float last_cos = 0.0f;
++    float last_ent = 0.0f;
++    int steps = 0;
++    bool triggered = false;
++
++    void reset(const ReasoningGuardConfig& c) {
++        cfg = c;
++        for (int i = 0; i < kRing; ++i) ring_h[i].clear();
++        ring_pos = 0;
++        ring_filled = 0;
++        ema_h.clear();
++        s_stat = 0.0f;
++        last_cos = 0.0f;
++        last_ent = 0.0f;
++        steps = 0;
++        triggered = false;
++    }
++
++    static inline float cosine_sim(const float* a, const float* b, size_t n) noexcept {
++        double dot = 0.0, na = 0.0, nb = 0.0;
++        for (size_t i = 0; i < n; ++i) {
++            const double ai = (double) a[i];
++            const double bi = (double) b[i];
++            dot += ai * bi;
++            na += ai * ai;
++            nb += bi * bi;
++        }
++        const double denom = std::sqrt(na * nb);
++        return (denom > 1e-12) ? (float) (dot / denom) : 0.0f;
++    }
++
++    // Observe post-mixer final hidden state h_t and next-token Shannon entropy ent_t (nats).
++    // Returns true iff CUSUM alarm trips at or past cusum_min_think.
++    inline bool observe(const float* h_t, size_t dim, float ent_t, int think_toks) {
++        last_ent = ent_t;
++        ++steps;
++        if (h_t == nullptr || dim == 0) return false;
++        if (ring_filled == 0 || ema_h.size() != dim) {
++            ring_h[0].assign(h_t, h_t + dim);
++            ring_pos = 1;
++            ring_filled = 1;
++            ema_h.assign(h_t, h_t + dim);
++            last_cos = 0.0f;
++            return false;
++        }
++        float max_c = cosine_sim(h_t, ema_h.data(), dim);
++        for (int i = 0; i < ring_filled; ++i) {
++            if (ring_h[i].size() == dim) {
++                max_c = std::max(max_c, cosine_sim(h_t, ring_h[i].data(), dim));
++            }
++        }
++        last_cos = max_c;
++
++        ring_h[ring_pos].assign(h_t, h_t + dim);
++        ring_pos = (ring_pos + 1) % kRing;
++        if (ring_filled < kRing) ++ring_filled;
++        for (size_t i = 0; i < dim; ++i) {
++            ema_h[i] = 0.85f * ema_h[i] + 0.15f * h_t[i];
++        }
++
++        const float cos_exc = std::max(0.0f, last_cos - cfg.cusum_cos_mu0) * 12.0f;
++        const float ent_exc = std::max(0.0f, cfg.cusum_ent_mu0 - ent_t) * 2.5f;
++        const float z = (cos_exc > 0.0f ? (cos_exc + ent_exc) : 0.0f) - cfg.cusum_drift_k;
++        s_stat = std::max(0.0f, s_stat + z);
++
++        if (think_toks >= cfg.cusum_min_think && s_stat >= cfg.cusum_thresh) {
++            triggered = true;
++            return true;
++        }
++        return false;
++    }
++};
++
++struct EatMonitor {
++    ReasoningGuardConfig cfg{};
++    int probes = 0;
++    float ema_mean = 0.0f;
++    float ema_var = 1.0f;
++    float last_h = 0.0f;
++    bool triggered = false;
++
++    void reset(const ReasoningGuardConfig& c) {
++        cfg = c;
++        probes = 0;
++        ema_mean = 0.0f;
++        ema_var = 1.0f;
++        last_h = 0.0f;
++        triggered = false;
++    }
++
++    // Numerically stable 1-token Shannon entropy H = -sum_v p(v) * ln(p(v)) in nats.
++    static inline float shannon_entropy_f32(const float* logits, int V) noexcept {
++        if (logits == nullptr || V <= 1) return 0.0f;
++        float max_l = logits[0];
++        for (int i = 1; i < V; ++i) {
++            if (logits[i] > max_l) max_l = logits[i];
++        }
++        double sum_exp = 0.0;
++        double sum_x_exp = 0.0;
++        for (int i = 0; i < V; ++i) {
++            const double d = (double) (logits[i] - max_l);
++            if (d < -30.0) continue;
++            const double e = std::exp(d);
++            sum_exp += e;
++            sum_x_exp += d * e;
++        }
++        if (sum_exp <= 0.0) return 0.0f;
++        const double h = std::log(sum_exp) - (sum_x_exp / sum_exp);
++        return (float) std::max(0.0, h);
++    }
++
++    // Observe virtual-</think> entropy probe H_t; returns true iff EAT should inject </think>.
++    inline bool observe(float h_t) noexcept {
++        last_h = h_t;
++        ++probes;
++        if (probes == 1) {
++            ema_mean = h_t;
++            ema_var = 1.0f;
++            return false;
++        }
++        const float a = std::clamp(cfg.eat_ema_alpha, 0.05f, 0.95f);
++        const float diff = h_t - ema_mean;
++        ema_mean += a * diff;
++        if (probes == 2) {
++            ema_var = diff * diff;
++        } else {
++            ema_var = (1.0f - a) * (ema_var + a * diff * diff);
++        }
++        if (probes >= 2 && ema_var < cfg.eat_var_thresh) {
++            triggered = true;
++            return true;
++        }
++        return false;
++    }
++};
++
++struct ThinkSpanTracker {
++    bool in_thinking = false;
++    int think_tokens = 0;
++    int32_t prev_token = -1;
++    bool pending_eat_probe = false;
++    int eat_fires = 0;
++    int cusum_fires = 0;
++
++    void reset() noexcept {
++        in_thinking = false;
++        think_tokens = 0;
++        prev_token = -1;
++        pending_eat_probe = false;
++        eat_fires = 0;
++        cusum_fires = 0;
++    }
++
++    // Initialize in_thinking from prompt tokens (e.g., Qwen chat template ending with <think>\n).
++    template <typename IntT>
++    void init_from_prompt(const IntT* ids, size_t n, const ReasoningGuardConfig& cfg) noexcept {
++        reset();
++        if (ids == nullptr || n == 0) return;
++        for (size_t i = 0; i < n; ++i) {
++            const int32_t t = (int32_t) ids[i];
++            if (t == cfg.think_start_id) {
++                in_thinking = true;
++                think_tokens = 0;
++            } else if (t == cfg.think_end_id) {
++                in_thinking = false;
++                think_tokens = 0;
++            }
++            prev_token = t;
++        }
++    }
++
++    // Qwen4 / Qwen3.8-Flash-Next ByteLevel BPE paragraph-break tokens (\n\n = 271, \n = 198, plus multi-\n tokens).
++    static inline bool is_paragraph_break(int32_t tok, int32_t prev_tok) noexcept {
++        if (tok == 271) return true;
++        if (tok == 198 && prev_tok == 198) return true;
++        switch (tok) {
++            case 987:    // ĊĊĊĊ
++            case 1358:   // ĊĊĊ
++            case 4558:   // ĠĊĊ
++            case 4969:   // ĊĊĊĊĊĊ
++            case 5773:   // ĊĊĊĊĊĊĊĊ
++            case 14200:  // ĊĊĊĊĊ
++            case 14305:  // ĠĊĊĊ
++            case 14379:  // ĠĠĠĠĊĊ
++            case 15334:  // ĉĊĊ
++            case 18050:  // ĠĠĊĊ
++                return true;
++            default:
++                return false;
++        }
++    }
++
++    inline void on_token(int32_t tok, const ReasoningGuardConfig& cfg) noexcept {
++        if (tok == cfg.think_start_id) {
++            in_thinking = true;
++            think_tokens = 0;
++            pending_eat_probe = false;
++        } else if (tok == cfg.think_end_id) {
++            in_thinking = false;
++            pending_eat_probe = false;
++        } else if (in_thinking) {
++            ++think_tokens;
++            if (cfg.eat_enable && think_tokens >= cfg.eat_min_think && is_paragraph_break(tok, prev_token)) {
++                pending_eat_probe = true;
++            }
++        }
++        prev_token = tok;
++    }
++};
++
++}  // namespace strata::core
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index daf0fe7a6..3c09b0ad2 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -154,6 +154,10 @@ public:
+     bool prepare(int T, bool& no_vram, std::string& err);
+     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
+     bool copy_logits(int t, float* host) const;
++    /// Reasoning guards (Internal CUSUM / EAT): compute 1-token Shannon entropy (nats) on GPU for row `t`
++    /// and optionally copy post-mixer final hidden state `head_mixed_[t]` (n_embd floats) to `out_hidden`.
++    /// Allocates a tiny scratch buffer lazily on first call (zero VRAM / zero overhead when guards are OFF).
++    bool row_entropy_and_hidden(int t, float& out_entropy, std::vector<float>* out_hidden);
+     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
+     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
+     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
+@@ -941,6 +945,7 @@ private:
+     float* hit_xs_ = nullptr;
+     void* hit_scratch_ = nullptr;
+     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
++    float* guard_scratch_ = nullptr;   ///< lazy 256-float scratch for logits_shannon_entropy_f32 (0 B when guards off)
+     uint16_t* sh_bf16_ = nullptr;
+     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
+     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
+diff --git a/engine/include/strata/kernels/verify_kernels.hpp b/engine/include/strata/kernels/verify_kernels.hpp
+index 9afef07ba..22381e82c 100644
+--- a/engine/include/strata/kernels/verify_kernels.hpp
++++ b/engine/include/strata/kernels/verify_kernels.hpp
+@@ -296,6 +296,9 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
+ /// be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.
+ inline constexpr int kNonfiniteBlocks = 16;
+ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
++/// Reasoning guards (Internal CUSUM / EAT): compute 1-token Shannon entropy H = -sum p*ln(p) in nats for one logit row
++/// of length `n_vocab`. `scratch` must hold at least 192 floats (64 blocks * 3 floats); result written to `*out_h`.
++void logits_shannon_entropy_f32(const float* logits, int n_vocab, float* scratch, float* out_h, void* stream);
+ /// True where row_top_prob_split runs as its own kernel (CUDA; AMD keeps the one-block row_top_prob, so it calls
+ /// that).  STRATA_MULTI_BLOCK_ARGMAX=0: off.
+ bool multi_block_head_ops();
+diff --git a/engine/src/core/reasoning_guards_test.cpp b/engine/src/core/reasoning_guards_test.cpp
+new file mode 100644
+index 000000000..ec3fd6c57
+--- /dev/null
++++ b/engine/src/core/reasoning_guards_test.cpp
+@@ -0,0 +1,150 @@
++// src/core/reasoning_guards_test.cpp - unit tests for InternalCusumGuard, EatMonitor, and ThinkSpanTracker.
++#include "strata/core/reasoning_guards.hpp"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++using namespace strata::core;
++
++namespace {
++
++int g_fail = 0;
++
++void check(bool cond, const char* msg) {
++    if (!cond) {
++        std::fprintf(stderr, "FAIL: %s\n", msg);
++        ++g_fail;
++    }
++}
++
++void test_shannon_entropy() {
++    // 1. Uniform over 4 classes -> ln(4)
++    const float u4[4] = {1.0f, 1.0f, 1.0f, 1.0f};
++    const float hu4 = EatMonitor::shannon_entropy_f32(u4, 4);
++    check(std::fabs(hu4 - std::log(4.0f)) < 1e-5f, "uniform 4-class entropy == ln(4)");
++
++    // 2. Peaked delta -> ~0.0
++    const float peak[4] = {50.0f, -50.0f, -50.0f, -50.0f};
++    const float hp = EatMonitor::shannon_entropy_f32(peak, 4);
++    check(hp < 1e-5f, "peaked entropy == 0");
++
++    // 3. Binary equal -> ln(2), invariant under constant shift
++    const float b2[2] = {1234.5f, 1234.5f};
++    const float hb2 = EatMonitor::shannon_entropy_f32(b2, 2);
++    check(std::fabs(hb2 - std::log(2.0f)) < 1e-5f, "shifted binary entropy == ln(2)");
++}
++
++void test_eat_monitor() {
++    ReasoningGuardConfig cfg;
++    cfg.eat_enable = true;
++    cfg.eat_var_thresh = 0.05f;
++    cfg.eat_ema_alpha = 0.50f;
++
++    EatMonitor m;
++    m.reset(cfg);
++    // Probe 1 never triggers
++    check(!m.observe(2.50f), "EAT does not trigger on probe 1");
++    // High variance probe 2 (diff = 1.5 -> var = 2.25 >= 0.05)
++    check(!m.observe(1.00f), "EAT does not trigger on high-variance probe 2");
++    // Converged low-variance probes -> triggers
++    bool fired = false;
++    for (int i = 0; i < 8; ++i) {
++        if (m.observe(0.42f)) {
++            fired = true;
++            break;
++        }
++    }
++    check(fired && m.triggered, "EAT triggers once virtual-</think> entropy stabilizes");
++}
++
++void test_cusum_guard() {
++    ReasoningGuardConfig cfg;
++    cfg.cusum_enable = true;
++    cfg.cusum_thresh = 6.0f;
++    cfg.cusum_min_think = 32;
++
++    InternalCusumGuard g;
++    g.reset(cfg);
++
++    // Phase 1: diverse hidden states + high entropy -> should NOT trigger
++    const size_t D = 64;
++    std::vector<float> h(D);
++    for (int step = 0; step < 60; ++step) {
++        for (size_t i = 0; i < D; ++i) {
++            h[i] = std::sin((float) (step * 13 + i * 7)) + 0.5f * std::cos((float) (step * 29 - i * 3));
++        }
++        check(!g.observe(h.data(), D, 1.8f, step + 1), "CUSUM does not trip on diverse thinking");
++    }
++
++    // Phase 2: period-4 hidden-state lock-in + entropy collapse
++    std::vector<std::vector<float>> cycle(4, std::vector<float>(D));
++    for (int c = 0; c < 4; ++c) {
++        for (size_t i = 0; i < D; ++i) cycle[c][i] = std::sin((float) (c * 17 + i));
++    }
++    // Before min_think, must NOT trip even if repeating
++    g.reset(cfg);
++    for (int step = 0; step < 20; ++step) {
++        check(!g.observe(cycle[step % 4].data(), D, 0.08f, step + 1), "CUSUM respects min_think_tokens");
++    }
++    // Past min_think, must trip rapidly
++    bool tripped = false;
++    for (int step = 20; step < 50; ++step) {
++        if (g.observe(cycle[step % 4].data(), D, 0.08f, step + 20)) {
++            tripped = true;
++            break;
++        }
++    }
++    check(tripped && g.triggered, "CUSUM trips on period-4 lock-in past min_think");
++}
++
++void test_think_span_tracker() {
++    ReasoningGuardConfig cfg;
++    cfg.eat_enable = true;
++    cfg.eat_min_think = 4;
++
++    ThinkSpanTracker tr;
++    const int32_t prompt_open_think[] = {248045, 100, 248068, 198};
++    tr.init_from_prompt(prompt_open_think, 4, cfg);
++    check(tr.in_thinking && tr.think_tokens == 0, "prompt ending with <think>\\n starts in_thinking=true");
++
++    // 3 normal tokens + \n\n at token 4 -> arms pending_eat_probe
++    tr.on_token(10, cfg);
++    tr.on_token(11, cfg);
++    tr.on_token(12, cfg);
++    check(!tr.pending_eat_probe, "no probe before min_think");
++    tr.on_token(271, cfg);
++    check(tr.pending_eat_probe && tr.think_tokens == 4, "token 271 (\\n\\n) arms EAT probe at min_think");
++
++    // Consecutive \n (198) + \n (198) also arms probe
++    tr.pending_eat_probe = false;
++    tr.on_token(198, cfg);
++    check(!tr.pending_eat_probe, "single \\n does not arm EAT probe");
++    tr.on_token(198, cfg);
++    check(tr.pending_eat_probe, "two consecutive \\n tokens arm EAT probe");
++
++    // </think> exits thinking and clears pending probe
++    tr.on_token(248069, cfg);
++    check(!tr.in_thinking && !tr.pending_eat_probe, "</think> exits thinking cleanly");
++
++    // Prompt with closed <think>...</think> starts outside thinking
++    const int32_t prompt_closed[] = {248068, 10, 248069, 198};
++    tr.init_from_prompt(prompt_closed, 4, cfg);
++    check(!tr.in_thinking, "prompt with closed </think> starts in_thinking=false");
++}
++
++}  // namespace
++
++int main() {
++    test_shannon_entropy();
++    test_eat_monitor();
++    test_cusum_guard();
++    test_think_span_tracker();
++    if (g_fail == 0) {
++        std::printf("reasoning_guards_test: ALL PASS\n");
++        return 0;
++    }
++    std::fprintf(stderr, "reasoning_guards_test: %d FAILED\n", g_fail);
++    return 1;
++}
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 9c0916764..b2d467d34 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -897,6 +897,7 @@ Verifier::~Verifier() {
+     for (cudaEvent_t e : df_join_)
+         if (e) cudaEventDestroy(e);
+     if (arena_) cudaFree(arena_);
++    if (guard_scratch_) cudaFree(guard_scratch_);
+     if (mk_counters_) cudaFree(mk_counters_);
+     if (hcount_d_) cudaFree(hcount_d_);
+     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
+@@ -7432,6 +7433,40 @@ bool Verifier::copy_logits(int t, float* host) const {
+                       cudaMemcpyDeviceToHost) == cudaSuccess;
+ }
+ 
++bool Verifier::row_entropy_and_hidden(int t, float& out_entropy, std::vector<float>* out_hidden) {
++    out_entropy = 0.0f;
++#if defined(STRATA_GPU_METAL)
++    (void) t;
++    (void) out_hidden;
++    return false;
++#else
++    if (next_ != nullptr) return next_->row_entropy_and_hidden(t, out_entropy, out_hidden);
++    if (g_ == nullptr || head_logits_ == nullptr || t < 0 || t >= last_t_ || n_vocab_ <= 0) return false;
++    const OnDevice on_device(device_);
++    if (head_bitplane_used_) ensure_head_logits(last_t_);
++    ensure_full_logits(last_t_, false);
++    if (guard_scratch_ == nullptr) {
++        if (cudaMalloc(&guard_scratch_, 256 * sizeof(float)) != cudaSuccess) {
++            guard_scratch_ = nullptr;
++            return false;
++        }
++    }
++    const float* row_logits = head_logits_ + (size_t) t * (size_t) n_vocab_;
++    strata::kernels::logits_shannon_entropy_f32(row_logits, (int) n_vocab_, guard_scratch_, guard_scratch_ + 250, cs_);
++    if (cudaMemcpyAsync(&out_entropy, guard_scratch_ + 250, sizeof(float), cudaMemcpyDeviceToHost, cs_) != cudaSuccess)
++        return false;
++    if (out_hidden != nullptr) {
++        if (head_mixed_ == nullptr) return false;
++        const int64_t N = g_->n_embd;
++        out_hidden->resize((size_t) N);
++        if (cudaMemcpyAsync(out_hidden->data(), head_mixed_ + (size_t) t * (size_t) N,
++                            (size_t) N * sizeof(float), cudaMemcpyDeviceToHost, cs_) != cudaSuccess)
++            return false;
++    }
++    return cudaStreamSynchronize(cs_) == cudaSuccess;
++#endif
++}
++
+ 
+ // ================================ PIPELINED WINDOWS (see verify.hpp) ================================
+ //
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index d2cc0a333..1e859e3bf 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -3892,4 +3892,106 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
+ }
+ #endif
+ 
++namespace {
++
++constexpr int kEntropyBlocks = 64;
++constexpr int kEntropyThreads = 256;
++
++__global__ void k_logits_entropy_part(const float* __restrict__ logits, int n_vocab, float* __restrict__ scratch) {
++    __shared__ float smax[kEntropyThreads];
++    __shared__ float ssum[kEntropyThreads];
++    __shared__ float sxsum[kEntropyThreads];
++
++    const int tid = threadIdx.x;
++    const int gid = blockIdx.x * kEntropyThreads + tid;
++    const int stride = kEntropyBlocks * kEntropyThreads;
++
++    float local_max = -1e30f;
++    for (int i = gid; i < n_vocab; i += stride) {
++        const float v = logits[i];
++        if (v > local_max) local_max = v;
++    }
++    smax[tid] = local_max;
++    __syncthreads();
++    for (int off = kEntropyThreads / 2; off > 0; off >>= 1) {
++        if (tid < off && smax[tid + off] > smax[tid]) smax[tid] = smax[tid + off];
++        __syncthreads();
++    }
++    const float bmax = smax[0];
++    __syncthreads();
++
++    float sum_e = 0.0f;
++    float sum_xe = 0.0f;
++    for (int i = gid; i < n_vocab; i += stride) {
++        const float d = logits[i] - bmax;
++        if (d > -30.0f) {
++            const float e = expf(d);
++            sum_e += e;
++            sum_xe += d * e;
++        }
++    }
++    ssum[tid] = sum_e;
++    sxsum[tid] = sum_xe;
++    __syncthreads();
++    for (int off = kEntropyThreads / 2; off > 0; off >>= 1) {
++        if (tid < off) {
++            ssum[tid] += ssum[tid + off];
++            sxsum[tid] += sxsum[tid + off];
++        }
++        __syncthreads();
++    }
++    if (tid == 0) {
++        scratch[blockIdx.x * 3 + 0] = bmax;
++        scratch[blockIdx.x * 3 + 1] = ssum[0];
++        scratch[blockIdx.x * 3 + 2] = sxsum[0];
++    }
++}
++
++__global__ void k_logits_entropy_final(const float* __restrict__ scratch, float* __restrict__ out_h) {
++    __shared__ float smax[kEntropyBlocks];
++    __shared__ float ssum[kEntropyBlocks];
++    __shared__ float sxsum[kEntropyBlocks];
++
++    const int tid = threadIdx.x;
++    const float bm = scratch[tid * 3 + 0];
++    const float bs = scratch[tid * 3 + 1];
++    const float bx = scratch[tid * 3 + 2];
++    smax[tid] = bm;
++    __syncthreads();
++    for (int off = kEntropyBlocks / 2; off > 0; off >>= 1) {
++        if (tid < off && smax[tid + off] > smax[tid]) smax[tid] = smax[tid + off];
++        __syncthreads();
++    }
++    const float gmax = smax[0];
++    __syncthreads();
++
++    const float delta = bm - gmax;
++    const float scale = (delta > -30.0f) ? expf(delta) : 0.0f;
++    ssum[tid] = bs * scale;
++    sxsum[tid] = (bx + bs * delta) * scale;
++    __syncthreads();
++    for (int off = kEntropyBlocks / 2; off > 0; off >>= 1) {
++        if (tid < off) {
++            ssum[tid] += ssum[tid + off];
++            sxsum[tid] += sxsum[tid + off];
++        }
++        __syncthreads();
++    }
++    if (tid == 0) {
++        const float Z = ssum[0];
++        const float h = (Z > 0.0f) ? (logf(Z) - (sxsum[0] / Z)) : 0.0f;
++        *out_h = (h > 0.0f) ? h : 0.0f;
++    }
++}
++
++}  // namespace
++
++void logits_shannon_entropy_f32(const float* logits, int n_vocab, float* scratch, float* out_h, void* stream) {
++    if (logits == nullptr || scratch == nullptr || out_h == nullptr || n_vocab <= 1) return;
++    cudaStream_t cs = static_cast<cudaStream_t>(stream);
++    k_logits_entropy_part<<<kEntropyBlocks, kEntropyThreads, 0, cs>>>(logits, n_vocab, scratch);
++    k_logits_entropy_final<<<1, kEntropyBlocks, 0, cs>>>(scratch, out_h);
++    check("logits_shannon_entropy_f32");
++}
++
+ }  // namespace strata::kernels
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index cdcb1684d..63f76e245 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -52,6 +52,7 @@
+ #include "strata/core/expert_cache.hpp"
+ #include "strata/core/expert_nibble.hpp"
+ #include "strata/core/conversation_snapshot.hpp"
++#include "strata/core/reasoning_guards.hpp"
+ #include "strata/core/lookup_default.hpp"
+ #include "strata/core/serve_stop_bound.hpp"
+ #include "strata/core/conversation_file.hpp"
+@@ -1255,6 +1256,9 @@ struct Options {
+     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
+     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+ #endif
++    /// Reasoning guards: Internal-State CUSUM Loop Guard (arXiv:2601.05693) and EAT Early Stopping (arXiv:2509.26522).
++    /// Opt-in (both OFF by default -> zero overhead, bit-exact with stock decode).
++    strata::core::ReasoningGuardConfig rg;
+ };
+ 
+ void usage() {
+@@ -1448,6 +1452,13 @@ void usage() {
+                  "  --loop-cd-thinking   opt-in: gate LoopCD-Hidden to active <think>...</think> spans only\n"
+                  "  --loop-cd-think-ids START END  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
+ #endif
++                 "  --cusum-internal-guard  opt-in: Internal-State CUSUM thinking loop guard (hidden cos-sim + entropy -> </think>)\n"
++                 "  --cusum-thresh F     CUSUM alarm threshold S_t >= F (default 6.0)\n"
++                 "  --cusum-min-think-tokens N  minimum <think> tokens before CUSUM can trip (default 256)\n"
++                 "  --eat-enable         opt-in: EAT entropy-driven early stopping of thinking via GDN-safe T=2 virtual </think> probe\n"
++                 "  --eat-var-thresh F   EAT EMA variance threshold for virtual-</think> entropy (default 0.05)\n"
++                 "  --eat-min-think-tokens N  minimum <think> tokens before EAT probes on paragraph breaks (default 128)\n"
++                 "  --guard-think-ids START END  <think> and </think> token IDs for CUSUM/EAT (default 248068 248069)\n"
+                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
+                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
+                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
+@@ -4448,6 +4459,16 @@ int main(int argc, char** argv) {
+             o.loop_cd_thinking = true;
+         }
+ #endif
++        else if (a == "--cusum-internal-guard") o.rg.cusum_enable = true;
++        else if (a == "--cusum-thresh") o.rg.cusum_thresh = std::strtof(next("--cusum-thresh"), nullptr);
++        else if (a == "--cusum-min-think-tokens") o.rg.cusum_min_think = std::atoi(next("--cusum-min-think-tokens"));
++        else if (a == "--eat-enable") o.rg.eat_enable = true;
++        else if (a == "--eat-var-thresh") o.rg.eat_var_thresh = std::strtof(next("--eat-var-thresh"), nullptr);
++        else if (a == "--eat-min-think-tokens") o.rg.eat_min_think = std::atoi(next("--eat-min-think-tokens"));
++        else if (a == "--guard-think-ids") {
++            o.rg.think_start_id = (int32_t) std::atoi(next("--guard-think-ids"));
++            o.rg.think_end_id = (int32_t) std::atoi(next("--guard-think-ids"));
++        }
+         else if (a == "--no-spec-split") o.spec_split = false;
+         else if (a == "--eos-ids") {
+             std::string e;
+@@ -24298,6 +24319,15 @@ int main(int argc, char** argv) {
+             auto draft_df2 = [&](int) -> bool { return false; };
+ #endif
+             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
++            strata::core::ThinkSpanTracker think_tr;
++            strata::core::InternalCusumGuard cusum_guard;
++            strata::core::EatMonitor eat_mon;
++            std::vector<float> guard_hidden_buf;
++            if (o.rg.any_enabled()) {
++                think_tr.init_from_prompt(ids.data(), (size_t) n, o.rg);
++                cusum_guard.reset(o.rg);
++                eat_mon.reset(o.rg);
++            }
+ #ifdef STRATA_WITH_LOOP
+             if (req_la.loaded() && !pl_ran && !cancelled &&
+                 !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(p), err)) {
+@@ -24454,15 +24484,33 @@ int main(int argc, char** argv) {
+                 }
+                 int T_mtp = T;
+                 T += chain_n;
++                bool eat_probe_round = false;
++                if (o.rg.eat_enable && think_tr.pending_eat_probe && think_tr.in_thinking && !first_window && !merged &&
++                    ver.max_t() >= 2 && (int) window.size() >= 2 && (int) outv.size() >= 2 &&
++                    p + 2 <= o.max_context && produced_n + 2 <= cap_now()) {
++                    eat_probe_round = true;
++                    think_tr.pending_eat_probe = false;
++                    T = 2;
++                    T_mtp = 1;
++                    chain_n = 0;
++                    from_sfx = false;
++                    sfx_pad = 0;
++                    win_forced = false;
++                }
+                 const bool timed_round = !first_window;
+                 const Clock::time_point round0 = Clock::now();
+                 if (p + T > o.max_context) break;
+-                window[0] = x;
+-                for (int i = 1; i < T_mtp; ++i)
+-                    window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
+-                                         : from_sfx ? sbuf[(size_t) i - 1]
+-                                                    : drafts[(size_t) i - 1];
+-                for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
++                if (eat_probe_round) {
++                    window[0] = x;
++                    window[1] = o.rg.think_end_id;
++                } else {
++                    window[0] = x;
++                    for (int i = 1; i < T_mtp; ++i)
++                        window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
++                                             : from_sfx ? sbuf[(size_t) i - 1]
++                                                        : drafts[(size_t) i - 1];
++                    for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
++                }
+                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                 drive.d.layers = 0;
+                 drive.d.experts = 0;
+@@ -24641,8 +24689,10 @@ int main(int argc, char** argv) {
+                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
+                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
+                 // (never on a first window: a merged one holds prompt tokens, not drafts)
+-                if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
+-                else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
++                if (!eat_probe_round) {
++                    if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
++                    else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
++                }
+                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
+                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+                 bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+@@ -24710,6 +24760,57 @@ int main(int argc, char** argv) {
+                 }
+                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
+                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
++                if (eat_probe_round) {
++                    float h_virt = 0.0f;
++                    if (ver.row_entropy_and_hidden(1, h_virt, nullptr)) {
++                        const bool eat_fire = eat_mon.observe(h_virt);
++                        if (eat_fire) {
++                            ++think_tr.eat_fires;
++                            std::fprintf(stderr,
++                                         "[eat] probe=#%d H=%.4f ema_mean=%.4f ema_var=%.4f (< %.4f) think_toks=%d -> inject </think>\n",
++                                         eat_mon.probes, h_virt, eat_mon.ema_mean, eat_mon.ema_var, o.rg.eat_var_thresh,
++                                         think_tr.think_tokens);
++                            outv[0] = o.rg.think_end_id;
++                            a = 1;
++                        } else if (outv[0] != o.rg.think_end_id) {
++                            a = 0;
++                        }
++                    } else if (outv[0] != o.rg.think_end_id) {
++                        a = 0;
++                    }
++                } else if (o.rg.any_enabled() && think_tr.in_thinking) {
++                    const int i0 = merged ? a : 0;
++                    int cur_think = think_tr.think_tokens;
++                    int32_t cur_prev = think_tr.prev_token;
++                    for (int i = i0; i <= a; ++i) {
++                        const int32_t tok_i = outv[(size_t) i];
++                        const bool is_eos_i = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) tok_i) != o.eos_ids.end();
++                        if (tok_i == o.rg.think_end_id || is_eos_i) break;
++                        ++cur_think;
++                        if (o.rg.cusum_enable) {
++                            float ent_i = 0.0f;
++                            if (ver.row_entropy_and_hidden(i, ent_i, &guard_hidden_buf)) {
++                                if (cusum_guard.observe(guard_hidden_buf.data(), guard_hidden_buf.size(), ent_i, cur_think)) {
++                                    ++think_tr.cusum_fires;
++                                    std::fprintf(stderr,
++                                                 "[cusum] step=%d think_toks=%d S=%.3f (>= %.3f) cos=%.4f H=%.4f -> inject </think>\n",
++                                                 cusum_guard.steps, cur_think, cusum_guard.s_stat, o.rg.cusum_thresh,
++                                                 cusum_guard.last_cos, cusum_guard.last_ent);
++                                    outv[(size_t) i] = o.rg.think_end_id;
++                                    a = i;
++                                    break;
++                                }
++                            }
++                        }
++                        // Align multi-token SD windows (--spec 5) so EAT probes </think> right after \n\n, never mid-sentence.
++                        if (o.rg.eat_enable && !merged && i < a && cur_think >= o.rg.eat_min_think &&
++                            strata::core::ThinkSpanTracker::is_paragraph_break(tok_i, cur_prev)) {
++                            a = i;
++                            break;
++                        }
++                        cur_prev = tok_i;
++                    }
++                }
+                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
+                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
+                     for (int i = 0; i <= a; ++i) {
+@@ -24784,7 +24885,7 @@ int main(int argc, char** argv) {
+                     keep_ms += std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
+                 }
+ #endif
+-                if (!merged) {   // (a merged window's rows are prompt tokens, not drafts)
++                if (!merged && !eat_probe_round) {   // (a merged window's rows are prompt tokens, not drafts)
+                     draft_offered += T - 1;
+                     draft_accepted += a;
+                     if (from_sfx && sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a);
+@@ -24794,6 +24895,7 @@ int main(int argc, char** argv) {
+                 bool eos = false;
+                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
+                     std::printf("T %d\n", (int) outv[(size_t) i]);
++                    if (o.rg.any_enabled()) think_tr.on_token(outv[(size_t) i], o.rg);
+                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
+                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
+                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
+@@ -26823,6 +26925,15 @@ int main(int argc, char** argv) {
+                                   nullptr, gated_proposal ? &generation : nullptr);
+         };
+         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
++        strata::core::ThinkSpanTracker cli_think_tr;
++        strata::core::InternalCusumGuard cli_cusum_guard;
++        strata::core::EatMonitor cli_eat_mon;
++        std::vector<float> cli_guard_hidden_buf;
++        if (o.rg.any_enabled()) {
++            cli_think_tr.init_from_prompt(o.tokens.data(), o.tokens.size(), o.rg);
++            cli_cusum_guard.reset(o.rg);
++            cli_eat_mon.reset(o.rg);
++        }
+         while ((int64_t) produced.size() < max_new) {
+             const Clock::time_point t0 = Clock::now();
+             bool dfr_lookup = false;
+@@ -26956,15 +27067,31 @@ int main(int argc, char** argv) {
+                     }
+                 }
+             }
+-            const int T_mtp = T;
++            int T_mtp = T;
+             T += chain_n;
++            bool cli_eat_probe_round = false;
++            if (o.rg.eat_enable && cli_think_tr.pending_eat_probe && cli_think_tr.in_thinking && !first_window &&
++                !round_is_tree && ver.max_t() >= 2 && (int) window.size() >= 2 && (int) outv.size() >= 2 &&
++                p + 2 <= o.max_context && (int64_t) produced.size() + 2 <= max_new) {
++                cli_eat_probe_round = true;
++                cli_think_tr.pending_eat_probe = false;
++                T = 2;
++                T_mtp = 1;
++                chain_n = 0;
++                from_sfx = false;
++                use_tree_tokens = false;
++                round_is_tree = false;
++            }
+             const bool timed_round = !first_window;
+             ++window_hist[(size_t) T];
+             if (p + T > o.max_context) {
+                 std::fprintf(stderr, "strata generate: ran out of context at position %lld\n", (long long) p);
+                 return 2;
+             }
+-            if (use_tree_tokens) {
++            if (cli_eat_probe_round) {
++                window[0] = x;
++                window[1] = o.rg.think_end_id;
++            } else if (use_tree_tokens) {
+                 for (int i = 0; i < T; ++i) window[(size_t) i] = cur_tree.tok[i];
+             } else {
+                 window[0] = x;
+@@ -27006,10 +27133,12 @@ int main(int argc, char** argv) {
+                     std::fprintf(stderr, "strata: fetch verify: %lld admitted slots read back, %lld differ\n",
+                                  (long long) checked, (long long) bad);
+             }
+-            if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
+-            // the MTP's q lists judge only candidates the MTP drew: DFlash2's are a deterministic pick (exact-match path)
+-            else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
+-                ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
++            if (!cli_eat_probe_round) {
++                if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
++                // the MTP's q lists judge only candidates the MTP drew: DFlash2's are a deterministic pick (exact-match path)
++                else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
++                    ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
++            }
+             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
+             const bool run_ok = round_is_tree
+                 ? ver.run_tree(T, cur_tree, p, decode_pool_fn, &drive, outv.data(), err)
+@@ -27065,6 +27194,56 @@ int main(int argc, char** argv) {
+                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                 if (ubtree_mode > 0 && !first_window && !from_sfx) ++ub_lin_rounds;
+             }
++            if (cli_eat_probe_round) {
++                float h_virt = 0.0f;
++                if (ver.row_entropy_and_hidden(1, h_virt, nullptr)) {
++                    const bool eat_fire = cli_eat_mon.observe(h_virt);
++                    if (eat_fire) {
++                        ++cli_think_tr.eat_fires;
++                        std::fprintf(stderr,
++                                     "[eat] probe=#%d H=%.4f ema_mean=%.4f ema_var=%.4f (< %.4f) think_toks=%d -> inject </think>\n",
++                                     cli_eat_mon.probes, h_virt, cli_eat_mon.ema_mean, cli_eat_mon.ema_var, o.rg.eat_var_thresh,
++                                     cli_think_tr.think_tokens);
++                        outv[0] = o.rg.think_end_id;
++                        a = 1;
++                    } else if (outv[0] != o.rg.think_end_id) {
++                        a = 0;
++                    }
++                } else if (outv[0] != o.rg.think_end_id) {
++                    a = 0;
++                }
++            } else if (o.rg.any_enabled() && cli_think_tr.in_thinking) {
++                int cur_think = cli_think_tr.think_tokens;
++                int32_t cur_prev = cli_think_tr.prev_token;
++                for (int i = 0; i <= a; ++i) {
++                    const int32_t tok_i = outv[(size_t) i];
++                    const bool is_eos_i = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) tok_i) != o.eos_ids.end();
++                    if (tok_i == o.rg.think_end_id || is_eos_i) break;
++                    ++cur_think;
++                    if (o.rg.cusum_enable) {
++                        float ent_i = 0.0f;
++                        const int row_idx = round_is_tree ? tree_path[i] : i;
++                        if (ver.row_entropy_and_hidden(row_idx, ent_i, &cli_guard_hidden_buf)) {
++                            if (cli_cusum_guard.observe(cli_guard_hidden_buf.data(), cli_guard_hidden_buf.size(), ent_i, cur_think)) {
++                                ++cli_think_tr.cusum_fires;
++                                std::fprintf(stderr,
++                                             "[cusum] step=%d think_toks=%d S=%.3f (>= %.3f) cos=%.4f H=%.4f -> inject </think>\n",
++                                             cli_cusum_guard.steps, cur_think, cli_cusum_guard.s_stat, o.rg.cusum_thresh,
++                                             cli_cusum_guard.last_cos, cli_cusum_guard.last_ent);
++                                outv[(size_t) i] = o.rg.think_end_id;
++                                a = i;
++                                break;
++                            }
++                        }
++                    }
++                    if (o.rg.eat_enable && i < a && cur_think >= o.rg.eat_min_think &&
++                        strata::core::ThinkSpanTracker::is_paragraph_break(tok_i, cur_prev)) {
++                        a = i;
++                        break;
++                    }
++                    cur_prev = tok_i;
++                }
++            }
+             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
+             if (first_window) {
+                 first_window = false;
+@@ -27097,14 +27276,17 @@ int main(int argc, char** argv) {
+                 return 1;
+             }
+             ++rounds;
+-            drafts_total += T - 1;
+-            drafts_ok += a;
++            if (!cli_eat_probe_round) {
++                drafts_total += T - 1;
++                drafts_ok += a;
++            }
+             ++accepted_hist[(size_t) a];
+             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; if (sfx_on) sfx.observe(T - 1, a); }
+             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
+             bool eos = false;
+             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
+                 produced.push_back(outv[(size_t) i]);
++                if (o.rg.any_enabled()) cli_think_tr.on_token(outv[(size_t) i], o.rg);
+                 if (sfx_on) sfx.append(outv[(size_t) i]);
+                 if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
