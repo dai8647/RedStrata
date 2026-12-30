@@ -19,9 +19,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from collect_hessian import GgufReader, GGUF_SHARD1, OUT_DIR, bf16_round_np
 
 DLL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "viterbi_hip.dll")
-LIB_DIR_1 = r"C:\Users\dai86\Strata\build-hip-fork-gfx1101"
-LIB_DIR_2 = r"C:\Users\dai86\Strata\build-hip-v0228-0176\rocm\bin"
-ROCM_BIN  = r"C:\Users\dai86\Strata-nemochonk-lab\.rocm-win\Lib\site-packages\_rocm_sdk_devel\bin"
+LIB_DIR_1 = r"<STRATA_DIR>\build-hip-fork-gfx1101"
+LIB_DIR_2 = r"<STRATA_DIR>\build-hip-v0228-0176\rocm\bin"
+ROCM_BIN  = r"<REDSTRATA_DIR>\.rocm-win\Lib\site-packages\_rocm_sdk_devel\bin"
 
 
 def load_viterbi_dll():

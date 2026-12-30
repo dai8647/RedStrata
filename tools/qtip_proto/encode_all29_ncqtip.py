@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import qtip_requant_probe as qp
 from collect_hessian import GgufReader, dequant_mxfp4_raw, bf16_round_np, OUT_DIR
 
-MODEL_DIR   = r"C:\Users\dai86\.lmstudio\models\synthetic0x\NemoChonk-Nano-95B-A7B-Heretic-GGUF"
+MODEL_DIR   = r"<MODELS_DIR>\synthetic0x\NemoChonk-Nano-95B-A7B-Heretic-GGUF"
 OUT_NCQTIP  = os.path.join(MODEL_DIR, "NemoChonk-Nano-95B-A7B-Heretic-QTIP3-L14.ncqtip")
 TAPS_DIR    = os.path.join(OUT_DIR, "taps_cal")
 

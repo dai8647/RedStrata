@@ -28,7 +28,7 @@ from eval_step1_gate import (
     make_env, run_eval_ppl, compute_kl_from_top512,
 )
 
-PRIOR_HPP = r"C:\Users\dai86\Strata-nemochonk-lab\engine\src\nemochonk\nc_gguf_prior.hpp"
+PRIOR_HPP = r"<REDSTRATA_DIR>\engine\src\nemochonk\nc_gguf_prior.hpp"
 MOE_ORDINAL_BLK14 = 9
 L_BITS = 14
 T_SEQ = 256
@@ -208,7 +208,7 @@ def run_tool_gate_v2(sidecar_path: str, mode: str, tag: str):
     PORT = 18088
     cfg_path = os.path.join(OUT_DIR, f"tmp_v2_{tag}.json")
     log_path = os.path.join(OUT_DIR, f"tmp_v2_{tag}.log")
-    base_cfg = json.load(open(r"C:\Users\dai86\Strata\strata-nemochonk-95b-heretic.json", "r", encoding="utf-8"))
+    base_cfg = json.load(open(r"<STRATA_DIR>\strata-nemochonk-95b-heretic.json", "r", encoding="utf-8"))
     base_cfg["exe"] = ENGINE_EXE
     base_cfg["log"] = log_path
     # Strip any existing --expert-quant / --qtip-sidecar
@@ -228,7 +228,7 @@ def run_tool_gate_v2(sidecar_path: str, mode: str, tag: str):
     print(f"\n[Part B] Tool-Calling Gate ({tag}: {mode}) on :{PORT}...", flush=True)
     proc = subprocess.Popen(
         [sys.executable, SERVER_SCRIPT, "--config", cfg_path, "--port", str(PORT)],
-        cwd=r"C:\Users\dai86\Strata",
+        cwd=r"<STRATA_DIR>",
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:

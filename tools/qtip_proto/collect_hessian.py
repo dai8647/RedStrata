@@ -10,13 +10,13 @@ import struct
 import subprocess
 import numpy as np
 
-GGUF_SHARD1 = r"C:\Users\dai86\.lmstudio\models\synthetic0x\NemoChonk-Nano-95B-A7B-Heretic-GGUF\NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf"
-ENGINE_EXE  = r"C:\Users\dai86\Strata\build-hip-fork-gfx1101\strata-nemochonk.exe"
-LIB_DIR_1   = r"C:\Users\dai86\Strata\build-hip-fork-gfx1101"
-LIB_DIR_2   = r"C:\Users\dai86\Strata\build-hip-v0228-0176\rocm\bin"
-TENSILE_DIR = r"C:\Users\dai86\Strata\build-hip-v0228-0176\rocm\bin\rocblas\library"
+GGUF_SHARD1 = r"<MODELS_DIR>\synthetic0x\NemoChonk-Nano-95B-A7B-Heretic-GGUF\NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf"
+ENGINE_EXE  = r"<STRATA_DIR>\build-hip-fork-gfx1101\strata-nemochonk.exe"
+LIB_DIR_1   = r"<STRATA_DIR>\build-hip-fork-gfx1101"
+LIB_DIR_2   = r"<STRATA_DIR>\build-hip-v0228-0176\rocm\bin"
+TENSILE_DIR = r"<STRATA_DIR>\build-hip-v0228-0176\rocm\bin\rocblas\library"
 
-OUT_DIR = r"C:\Users\dai86\.gemini\antigravity\brain\3539f310-aa1c-497c-af39-0ac5116d1788\scratch\qtip_step1"
+OUT_DIR = r"<USER_HOME>\.gemini\antigravity\brain\3539f310-aa1c-497c-af39-0ac5116d1788\scratch\qtip_step1"
 
 # Rich calibration text covering JA technical prose, Python/C++ code, and Tekken v15 tool-calling JSON
 CALIB_PROMPT = (

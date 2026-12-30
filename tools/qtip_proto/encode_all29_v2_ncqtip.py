@@ -26,7 +26,7 @@ from encode_all29_ncqtip import (
     compute_gguf_header_sha256, build_schur_plan, compute_layer_hessians,
 )
 
-PRIOR_HPP      = r"C:\Users\dai86\Strata-nemochonk-lab\engine\src\nemochonk\nc_gguf_prior.hpp"
+PRIOR_HPP      = r"<REDSTRATA_DIR>\engine\src\nemochonk\nc_gguf_prior.hpp"
 SRC_QTIP3_PATH = os.path.join(MODEL_DIR, "NemoChonk-Nano-95B-A7B-Heretic-QTIP3-L14.ncqtip")
 OUT_QTIP2_PATH = os.path.join(MODEL_DIR, "NemoChonk-Nano-95B-A7B-Heretic-QTIPv2-L14.ncqtip")
 TAPS_DIR       = os.path.join(OUT_DIR, "taps_cal")

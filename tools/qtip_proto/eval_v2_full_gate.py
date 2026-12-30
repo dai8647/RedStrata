@@ -20,9 +20,9 @@ from eval_step1_gate import (
     make_env, run_eval_ppl, compute_kl_from_top512,
 )
 
-QTIP3_SIDECAR = r"C:\Users\dai86\.lmstudio\models\synthetic0x\NemoChonk-Nano-95B-A7B-Heretic-GGUF\NemoChonk-Nano-95B-A7B-Heretic-QTIP3-L14.ncqtip"
-QTIP2_SIDECAR = r"C:\Users\dai86\.lmstudio\models\synthetic0x\NemoChonk-Nano-95B-A7B-Heretic-GGUF\NemoChonk-Nano-95B-A7B-Heretic-QTIPv2-L14.ncqtip"
-PROD_Q3_JSON  = r"C:\Users\dai86\Strata\strata-nemochonk-95b-heretic-qtip3.json"
+QTIP3_SIDECAR = r"<MODELS_DIR>\synthetic0x\NemoChonk-Nano-95B-A7B-Heretic-GGUF\NemoChonk-Nano-95B-A7B-Heretic-QTIP3-L14.ncqtip"
+QTIP2_SIDECAR = r"<MODELS_DIR>\synthetic0x\NemoChonk-Nano-95B-A7B-Heretic-GGUF\NemoChonk-Nano-95B-A7B-Heretic-QTIPv2-L14.ncqtip"
+PROD_Q3_JSON  = r"<STRATA_DIR>\strata-nemochonk-95b-heretic-qtip3.json"
 PORT          = 18088
 
 
@@ -178,7 +178,7 @@ def run_http_quality_gate(tag: str, mode: str, sidecar: str):
     print(f"\n=== [Part 3 HTTP Quality Gate] {tag} ({mode}) on :{PORT} ===", flush=True)
     proc = subprocess.Popen(
         [sys.executable, SERVER_SCRIPT, "--config", cfg_path, "--port", str(PORT)],
-        cwd=r"C:\Users\dai86\Strata",
+        cwd=r"<STRATA_DIR>",
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:

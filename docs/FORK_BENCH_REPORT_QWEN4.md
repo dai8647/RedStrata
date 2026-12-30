@@ -37,7 +37,7 @@
 ## 2. 専用フォークで実施した内容
 
 ### A. C++ フォークパッチ（ブランチ `fork/rx7800xt-gfx1101` / commit `95c402a`）
-ワークツリー: `C:\Users\dai86\Strata-fork-gfx1101`（`Strata-v0229-main` は無変更保全）
+ワークツリー: `<STRATA_FORK_DIR>`（`Strata-v0229-main` は無変更保全）
 
 1. **`engine/include/strata/core/rdna23_opt.hpp`**: `Rdna23Card::Rx7800Xt` (`gfx1101`, 60CU, 16GB, PCI ID `0x747e`) を追加し RDNA3 最適化パスを有効化。
 2. **`engine/src/program/generate.cpp`**: `Rx7800Xt` に RDNA3 向けの `STRATA_HC_UPMIX` / `STRATA_PF_HCDOWN` / `STRATA_GR_FUSED` / `STRATA_GDN_CHUNKED` 経路を適用。
@@ -46,16 +46,16 @@
 5. **`engine/src/core/mtp.cpp`**: 日本語トークンの MTP 受理率低下を防ぐため、`Rx7800Xt` ではデフォルトの語彙プレフィックス打ち切り（`0..49152`）を無効化（A/B 検証 `arm6` vs `arm9` で P1 `+2.7 tok/s`、P2 `+7.0 tok/s` の効果を確認）。
 
 ### B. `q4_lite` (`H=2048, FF=512`) 向け自前ビルド & 実機 hipBLASLt キャリブレーション
-- TheRock ROCm `10.2.0` (`device-gfx1101`) + MSVC `14.44` で `-DSTRATA_GEOMETRY=q4_lite` を指定し `gfx1101` 専用バイナリをビルド（配置先: `C:\Users\dai86\Strata\build-hip-fork-gfx1101\`）。
+- TheRock ROCm `10.2.0` (`device-gfx1101`) + MSVC `14.44` で `-DSTRATA_GEOMETRY=q4_lite` を指定し `gfx1101` 専用バイナリをビルド（配置先: `<STRATA_DIR>\build-hip-fork-gfx1101\`）。
 - 公式チューニング表は `H=2560` (Flash-Next) 向けのみで `Qwen4-35B` (`H=2048`) の全12シェイプがフォールバックしていたため、`tune_hipblaslt.exe` で **RX 7800 XT 実機にて全28シェイプを新規キャリブレーション**（最大 **7.59倍** の GEMM 高速化、実運用 Prefill でのフォールバック `0` を確認）。
-  - 保存先: `C:\Users\dai86\Strata\build-hip-fork-gfx1101\tuning\gfx1101-hipblaslt-100500.txt`
+  - 保存先: `<STRATA_DIR>\build-hip-fork-gfx1101\tuning\gfx1101-hipblaslt-100500.txt`
 
 ### C. 本番設定への反映とロールバック手順
-- バックアップ: `C:\Users\dai86\Strata\strata-qwen4-35b-ja-fixed.json.bak-0176`
-- 反映済み本番設定: `C:\Users\dai86\Strata\strata-qwen4-35b-ja-fixed.json`
-  - `exe`: `C:/Users/dai86/Strata/build-hip-fork-gfx1101/strata.exe`
-  - 追加 `env`: `STRATA_RDNA23=1`, `STRATA_RDNA23_EXACT=1`, `STRATA_HIPBLASLT_TUNING=C:/Users/dai86/Strata/build-hip-fork-gfx1101/tuning/gfx1101-hipblaslt-100500.txt`
+- バックアップ: `<STRATA_DIR>\strata-qwen4-35b-ja-fixed.json.bak-0176`
+- 反映済み本番設定: `<STRATA_DIR>\strata-qwen4-35b-ja-fixed.json`
+  - `exe`: `<STRATA_DIR>/build-hip-fork-gfx1101/strata.exe`
+  - 追加 `env`: `STRATA_RDNA23=1`, `STRATA_RDNA23_EXACT=1`, `STRATA_HIPBLASLT_TUNING=<STRATA_DIR>/build-hip-fork-gfx1101/tuning/gfx1101-hipblaslt-100500.txt`
 - **1コマンドでのロールバック**:
   ```powershell
-  Copy-Item C:\Users\dai86\Strata\strata-qwen4-35b-ja-fixed.json.bak-0176 C:\Users\dai86\Strata\strata-qwen4-35b-ja-fixed.json -Force
+  Copy-Item <STRATA_DIR>\strata-qwen4-35b-ja-fixed.json.bak-0176 <STRATA_DIR>\strata-qwen4-35b-ja-fixed.json -Force
   ```

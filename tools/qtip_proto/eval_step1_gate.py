@@ -14,14 +14,14 @@ import urllib.request
 import subprocess
 import numpy as np
 
-ENGINE_EXE = r"C:\Users\dai86\Strata-nemochonk-lab\build-hip-gfx1101\strata-nemochonk.exe"
-GGUF_SHARD1 = r"C:\Users\dai86\.lmstudio\models\synthetic0x\NemoChonk-Nano-95B-A7B-Heretic-GGUF\NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf"
-SIDECAR = r"C:\Users\dai86\.gemini\antigravity\brain\3539f310-aa1c-497c-af39-0ac5116d1788\scratch\qtip_step1\blk14.ncqtip"
-OUT_DIR = r"C:\Users\dai86\.gemini\antigravity\brain\3539f310-aa1c-497c-af39-0ac5116d1788\scratch\qtip_step1"
-LIB_DIR_1 = r"C:\Users\dai86\Strata\build-hip-fork-gfx1101"
-LIB_DIR_2 = r"C:\Users\dai86\Strata\build-hip-v0228-0176\rocm\bin"
-TENSILE_DIR = r"C:\Users\dai86\Strata\build-hip-v0228-0176\rocm\bin\rocblas\library"
-SERVER_SCRIPT = r"C:\Users\dai86\Strata\serve\nemochonk_server.py"
+ENGINE_EXE = r"<REDSTRATA_DIR>\build-hip-gfx1101\strata-nemochonk.exe"
+GGUF_SHARD1 = r"<MODELS_DIR>\synthetic0x\NemoChonk-Nano-95B-A7B-Heretic-GGUF\NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf"
+SIDECAR = r"<USER_HOME>\.gemini\antigravity\brain\3539f310-aa1c-497c-af39-0ac5116d1788\scratch\qtip_step1\blk14.ncqtip"
+OUT_DIR = r"<USER_HOME>\.gemini\antigravity\brain\3539f310-aa1c-497c-af39-0ac5116d1788\scratch\qtip_step1"
+LIB_DIR_1 = r"<STRATA_DIR>\build-hip-fork-gfx1101"
+LIB_DIR_2 = r"<STRATA_DIR>\build-hip-v0228-0176\rocm\bin"
+TENSILE_DIR = r"<STRATA_DIR>\build-hip-v0228-0176\rocm\bin\rocblas\library"
+SERVER_SCRIPT = r"<STRATA_DIR>\serve\nemochonk_server.py"
 
 # Held-out evaluation text (completely unseen during blk.14 Hessian calibration)
 EVAL_TEXT = (
@@ -167,7 +167,7 @@ TOOL_CASES = [
      [{"type": "function", "function": {"name": "convert_units", "description": "Convert data size units",
        "parameters": {"type": "object", "properties": {"value": {"type": "number"}, "from_unit": {"type": "string"}, "to_unit": {"type": "string"}}, "required": ["value", "from_unit", "to_unit"]}}}],
      "convert_units", ["value", "from_unit", "to_unit"]),
-    ("Git status (EN)", "Check git status of repository C:/Users/dai86/Strata-nemochonk-lab.",
+    ("Git status (EN)", "Check git status of repository <REDSTRATA_DIR>.",
      [{"type": "function", "function": {"name": "git_status", "description": "Get git status",
        "parameters": {"type": "object", "properties": {"repo_path": {"type": "string"}}, "required": ["repo_path"]}}}],
      "git_status", ["repo_path"]),
@@ -178,7 +178,7 @@ def run_tool_calling_gate(mode: str):
     PORT = 18088
     cfg_path = os.path.join(OUT_DIR, f"tmp_nemo_{mode}.json")
     log_path = os.path.join(OUT_DIR, f"tmp_nemo_{mode}.log")
-    base_cfg = json.load(open(r"C:\Users\dai86\Strata\strata-nemochonk-95b-heretic.json", "r", encoding="utf-8"))
+    base_cfg = json.load(open(r"<STRATA_DIR>\strata-nemochonk-95b-heretic.json", "r", encoding="utf-8"))
     base_cfg["exe"] = ENGINE_EXE
     base_cfg["log"] = log_path
     base_cfg["args"] = base_cfg["args"] + ["--expert-quant", mode, "--qtip-sidecar", SIDECAR]
@@ -189,7 +189,7 @@ def run_tool_calling_gate(mode: str):
     print(f"\n[Part B] Launching nemochonk_server.py ({mode}, blk14.ncqtip) on :{PORT}...", flush=True)
     proc = subprocess.Popen(
         [sys.executable, SERVER_SCRIPT, "--config", cfg_path, "--port", str(PORT)],
-        cwd=r"C:\Users\dai86\Strata",
+        cwd=r"<STRATA_DIR>",
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:

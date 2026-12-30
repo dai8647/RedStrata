@@ -1,0 +1,80 @@
+commit 9f5d1f62628d5854abc8fa5b2b5c835e42f45505
+Author: dai8647 <dai8647@gmail.com>
+Date:   Thu Dec 31 06:54:57 2026 +0900
+
+    port(strata-v0.2.47): rocBLAS tuning auto-discovery, rdna23_exact share guard, 15/16 OOM backoff, Wave64 ballot_sync
+
+diff --git a/engine/include/strata/hip_compat/intrinsics.hpp b/engine/include/strata/hip_compat/intrinsics.hpp
+index f81575240..309bc2814 100644
+--- a/engine/include/strata/hip_compat/intrinsics.hpp
++++ b/engine/include/strata/hip_compat/intrinsics.hpp
+@@ -133,7 +133,13 @@ __device__ __forceinline__ T shfl_sync(uint32_t mask, T value, int source_lane,
+ 
+ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
+     require_full_wave_mask(mask);
++#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
++    // Upstream Strata v0.2.47 (3b438cee F25): on Wave64 GPUs, extract the caller's 32-lane sub-warp half.
++    const unsigned long long b = __ballot(predicate);
++    return static_cast<unsigned>(__lane_id() >= 32u ? (b >> 32) : b);
++#else
+     return static_cast<unsigned>(__ballot(predicate));
++#endif
+ }
+ 
+ }  // namespace strata::hip_compat
+diff --git a/engine/src/prefill/gemm.cu b/engine/src/prefill/gemm.cu
+index 44f3bc711..5a780ad30 100644
+--- a/engine/src/prefill/gemm.cu
++++ b/engine/src/prefill/gemm.cu
+@@ -561,8 +561,15 @@ struct RocBlasState {
+ };
+ 
+ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
++    std::string path_own;
+     const char* path = std::getenv("STRATA_ROCBLAS_TUNING");
+-    if (!path || !*path) return nullptr;
++    if (path && (std::strcmp(path, "0") == 0 || std::strcmp(path, "off") == 0)) return nullptr;
++    if (!path || !*path) {
++        // Upstream Strata v0.2.47 (3b438cee L8): auto-discover packaged rocBLAS tuning tables in <engine_dir>/tuning/.
++        path_own = own_tuning_dir();
++        if (path_own.empty()) return nullptr;
++        path = path_own.c_str();
++    }
+     auto state = std::make_unique<RocBlasState>();
+     if (rocblas_create_handle(&state->handle) != rocblas_status_success) {
+         std::fprintf(stderr, "prefill gemm: rocBLAS handle creation failed; its default kernels run\n");
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 38e1f9efe..340152bc8 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -4084,7 +4084,8 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
+             const bool rx7900 = rcard == strata::core::Rdna23Card::Rx7900Xt || rcard == strata::core::Rdna23Card::Rx7800Xt;
+             const bool force_7900_share = std::getenv("STRATA_RDNA23_FORCE_7900_SHARE") != nullptr &&
+                                           std::getenv("STRATA_RDNA23_FORCE_7900_SHARE")[0] == '1';
+-            if (strata::core::rdna23_active_for(dev) && !no_pf_share && (!rx7900 || force_7900_share)) {
++            // Upstream Strata v0.2.47 (3b438cee F6): under STRATA_RDNA23_EXACT=1, skip arming the CPU share window.
++            if (strata::core::rdna23_active_for(dev) && !strata::core::rdna23_exact() && !no_pf_share && (!rx7900 || force_7900_share)) {
+                 g_share_default = true;
+                 g_share_limit_arch = 8193;
+                 g_share_nt_arch = 384;
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 63f76e245..ca4e2e4a8 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -10551,10 +10551,13 @@ int main(int argc, char** argv) {
+                     std::snprintf(commit, sizeof commit, " (Windows has %.1f GiB of commit left: RAM + page file)",
+                                   (double) ms.ullAvailPageFile / 1073741824.0);
+ #endif
+-                if (auto_cache && failed < 8 && shrink_to(cache_bytes() / 4 * 3)) {
++                // Upstream Strata v0.2.47 (3c6f0283 F14): gentle 15/16 OOM backoff for first 16 tries, then 3/4 up to 32 tries.
++                const int64_t cur_cb = cache_bytes();
++                const int64_t next_cb = failed < 16 ? (cur_cb * 15 / 16) : (cur_cb * 3 / 4);
++                if (auto_cache && failed < 32 && next_cb < cur_cb && shrink_to(next_cb)) {
+                     ++failed;
+-                    std::fprintf(stderr, "strata generate: %s%s; trying a smaller expert cache: %d slots\n", err.c_str(),
+-                                 commit, o.expert_cache);
++                    std::fprintf(stderr, "strata generate: %s%s; trying a smaller expert cache (%s step %d): %d slots\n", err.c_str(),
++                                 commit, failed <= 16 ? "15/16" : "3/4", failed, o.expert_cache);
+                     continue;
+                 }
+                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
