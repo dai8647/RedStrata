@@ -811,6 +811,40 @@ static bool test_parallel_moe_router() {
                     score_space ? "score" : "logit", mismatches, max_wd);
         if (mismatches > 0 || max_wd > 1e-5) ok = false;
     }
+    // Verify opt-in VRAM cache-bias tie-break (Strata PR #11523): boosts resident expert ranking while keeping exact true sigmoid weights
+    {
+        const float cb_scale = 2.5f;
+        std::vector<float> hl(E, -5.0f), hb(E, 0.0f);
+        for (int e = 0; e < K; ++e) hl[e] = 2.0f; // top-K baseline: experts 0..K-1 (sigmoid ~0.8808)
+        hl[K - 1] = 1.00f; // borderline cold expert (sigmoid ~0.7311)
+        hl[K]     = 0.90f; // slightly lower VRAM-resident expert (sigmoid ~0.7109, diff ~0.0202)
+        NcVramMask mask{};
+        mask.bits[K >> 6] |= (1ULL << (K & 63));
+        (void)cudaMemcpy(dl, hl.data(), E * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(db, hb.data(), E * sizeof(float), cudaMemcpyHostToDevice);
+        nc_moe_router_topk(dl, db, di, dw, 1, E, K, cb_scale, true, nullptr, {}, 0.05f, mask);
+        (void)cudaDeviceSynchronize();
+        std::vector<int32_t> gi(K);
+        std::vector<float> gw(K);
+        (void)cudaMemcpy(gi.data(), di, K * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(gw.data(), dw, K * sizeof(float), cudaMemcpyDeviceToHost);
+        bool picked_vram = false, dropped_cold = true;
+        double sum_sig = 0.0;
+        for (int k = 0; k < K; ++k) {
+            if (gi[k] == K) picked_vram = true;
+            if (gi[k] == K - 1) dropped_cold = false;
+            sum_sig += 1.0 / (1.0 + std::exp(-(double)hl[gi[k]]));
+        }
+        double w_err = 0.0;
+        for (int k = 0; k < K; ++k) {
+            double ref_w = (1.0 / (1.0 + std::exp(-(double)hl[gi[k]]))) * (cb_scale / sum_sig);
+            w_err = std::max(w_err, std::fabs((double)gw[k] - ref_w));
+        }
+        bool cb_ok = picked_vram && dropped_cold && (w_err < 1e-5);
+        std::printf("[%s] VRAM cache-biased MoE router (PR #11523): picked_vram=%d dropped_cold=%d w_err=%.2e\n",
+                    cb_ok ? "PASS" : "FAIL", (int)picked_vram, (int)dropped_cold, w_err);
+        if (!cb_ok) ok = false;
+    }
     (void)cudaFree(dl); (void)cudaFree(db); (void)cudaFree(di); (void)cudaFree(dw);
     return ok;
 }

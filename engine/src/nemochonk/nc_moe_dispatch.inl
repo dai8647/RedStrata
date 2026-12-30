@@ -113,8 +113,21 @@
         }
 
         nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream);
+        NcVramMask vram_mask{};
+        float eff_cache_bias = 0.0f;
+        if (cache_bias > 0.0f && T <= 8 && m.vram_slots < E && E <= 512) {
+            const bool use_ex_m = arena.decoding && m.borrowed;
+            const auto& sl_m = use_ex_m ? m.decode_slots : m.expert_to_slot;
+            if ((int)sl_m.size() >= E) {
+                for (int e = 0; e < E; ++e) {
+                    if (sl_m[(size_t)e] >= 0) vram_mask.bits[e >> 6] |= (1ULL << (e & 63));
+                }
+                eff_cache_bias = cache_bias;
+            }
+        }
         nc_moe_router_topk(g.d_router_logits, m.router_biases, g.d_topk_ids, g.d_topk_wts,
-                           T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
+                           T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream,
+                           {}, eff_cache_bias, vram_mask);
         nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream);
         if(split_fast){
             // Cold and hot rows reduce independently, both in fixed order.

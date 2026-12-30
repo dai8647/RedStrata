@@ -2201,7 +2201,8 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
                                       int32_t* __restrict__ topk_ids,
                                       float* __restrict__ topk_weights,
                                       int E, int K, float routed_scale,
-                                      bool bias_in_score_space,NcRouteTasks tasks) {
+                                      bool bias_in_score_space, NcRouteTasks tasks,
+                                      float cache_bias, NcVramMask vram_mask) {
     // 1 block of 256 threads per token; each thread holds 2 experts in registers (E <= 512)
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -2219,12 +2220,14 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
         sc0 = d_sigmoid(lg);
         float b = biases ? biases[e0] : 0.0f;
         ky0 = bias_in_score_space ? (sc0 + b) : (lg + b);
+        if (cache_bias > 0.0f && ((vram_mask.bits[e0 >> 6] >> (e0 & 63)) & 1ULL)) ky0 += cache_bias;
     }
     if (e1 < E) {
         float lg = l_row[e1];
         sc1 = d_sigmoid(lg);
         float b = biases ? biases[e1] : 0.0f;
         ky1 = bias_in_score_space ? (sc1 + b) : (lg + b);
+        if (cache_bias > 0.0f && ((vram_mask.bits[e1 >> 6] >> (e1 & 63)) & 1ULL)) ky1 += cache_bias;
     }
 
     __shared__ float   s_val[8];
@@ -2294,10 +2297,11 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,
                         int T, int E, int K, float routed_scale,
-                        bool bias_in_score_space, cudaStream_t stream,NcRouteTasks tasks) {
+                        bool bias_in_score_space, cudaStream_t stream, NcRouteTasks tasks,
+                        float cache_bias, NcVramMask vram_mask) {
     k_moe_router_topk_par<<<T, 256, 0, stream>>>(
         router_logits, router_biases, topk_ids, topk_weights,
-        E, K, routed_scale, bias_in_score_space,tasks);
+        E, K, routed_scale, bias_in_score_space, tasks, cache_bias, vram_mask);
 }
 
 // ============================================================================

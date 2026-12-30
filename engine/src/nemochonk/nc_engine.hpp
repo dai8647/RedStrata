@@ -92,6 +92,7 @@ struct NcEngineOpts {
     PsrConfig   psr{};                  // Phase 2 Step 4: Prefetch-Steered Routing (exact <=2 in-flight H2D / steered)
     EatConfig   eat{};                  // Phase 2 Step 5: EAT entropy-driven early thinking termination
     CecarConfig cecar{};                // Phase 2B Step 6: CECAR ML eviction & cache-conditional pruning
+    float cache_bias = 0.0f;            // Opt-in VRAM cache-biased MoE router tie-break (Strata PR #11523, decode T<=8, 0=lossless)
     MtiConfig   mti{};                  // Phase 2B Step 7: MTI sparse entropy-triggered CFG
     CusumConfig cusum{};                // Phase 2B Step 7: LoopBench internal-state CUSUM guard
     LsaIndexConfig lsa{};               // Phase 3 Step 8: LongCat Sparse Attention + IndexServe K_index

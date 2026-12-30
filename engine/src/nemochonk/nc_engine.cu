@@ -358,6 +358,7 @@ struct NcEngine::Impl {
     live::PsrPrefetchController psr_ctrl;
     bool cecar_evict = false;
     float cecar_prune_thresh = 0.0f;
+    float cache_bias = 0.0f;
     bool mti_weak_pass = false;
     int  last_logits_row = 0; // index into gl.d_logits for last accepted step's next-token logits
     bool reclaim_prefill = false;
@@ -1501,6 +1502,16 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     impl_->psr_ctrl.reset(opts.psr.max_inflight);
     impl_->cecar_evict=opts.cecar.evict_ml;
     impl_->cecar_prune_thresh=std::max(0.0f, opts.cecar.prune_thresh);
+    impl_->cache_bias = std::max(0.0f, opts.cache_bias);
+    if (impl_->cache_bias == 0.0f) {
+        if (const char* ev = std::getenv("NCX_CACHE_BIAS")) {
+            float b = std::strtof(ev, nullptr);
+            if (std::isfinite(b) && b > 0.0f) impl_->cache_bias = b;
+        }
+    }
+    if (impl_->cache_bias > 0.0f && !opts.quiet) {
+        std::fprintf(stderr, "[nc] cache_bias=%.4f (VRAM-resident router tie-break, decode T<=8)\n", impl_->cache_bias);
+    }
     impl_->apto_min_cold=std::max(6, opts.apto_min_cold);
     impl_->reclaim_prefill=opts.reclaim_prefill;
     if (opts.kv_quant != "bf16" && opts.kv_quant != "tq4") {

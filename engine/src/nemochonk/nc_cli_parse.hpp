@@ -303,6 +303,7 @@ inline bool parse_nc_cli(int argc, char** argv, const char* version, NcCliArgs& 
         else if (a == "--eat-min-think-tokens") opts.eat.min_think_tokens = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--cecar-evict") opt_flag(opts.cecar.evict_ml);
         else if (a == "--cecar-prune-thresh") opts.cecar.prune_thresh = std::max(0.0f, std::strtof(nx().c_str(), nullptr));
+        else if (a == "--cache-bias") opts.cache_bias = std::max(0.0f, std::strtof(nx().c_str(), nullptr));
         else if (a == "--mti-enable") opt_flag(opts.mti.enabled);
         else if (a == "--mti-entropy-thresh") opts.mti.entropy_thresh = std::strtof(nx().c_str(), nullptr);
         else if (a == "--mti-gamma") opts.mti.gamma = std::strtof(nx().c_str(), nullptr);

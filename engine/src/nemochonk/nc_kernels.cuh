@@ -216,10 +216,14 @@ struct NcRouteTasks {
     const uint8_t** d;
     int* tok;
 };
+struct NcVramMask {
+    uint64_t bits[8] = {};
+};
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,
                         int T, int E, int K, float routed_scale,
-                        bool bias_in_score_space, cudaStream_t stream,NcRouteTasks tasks={});
+                        bool bias_in_score_space, cudaStream_t stream, NcRouteTasks tasks = {},
+                        float cache_bias = 0.0f, NcVramMask vram_mask = {});
 
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,
