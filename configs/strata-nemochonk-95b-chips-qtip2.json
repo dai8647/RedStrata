@@ -1,5 +1,5 @@
 {
-  "_comment": "RedStrata NemoChonk-Nano-95B-A7B-CHiPS-QTIPv2-Hybrid production profile (AMD RX 7800 XT 16 GB gfx1101 + 96 GiB RAM, Windows 11 ROCm/HIP). Replace <STRATA_DIR>, <MODELS_DIR>, and <ROCM_BIN> with your local paths.",
+  "_comment": "RedStrata NemoChonk-Nano-95B-A7B-CHiPS-QTIPv2-Hybrid production profile (AMD RX 7800 XT 16 GB gfx1101 + 96 GiB RAM, Windows 11 ROCm/HIP). Replace <STRATA_DIR>, <MODELS_DIR>, and <ROCM_BIN> with your local paths. Optional 16 GB speed boost: add \"--cache-bias\", \"0.05\" (or \"0.02\" conservative) before \"--serve\", or set env NCX_CACHE_BIAS=0.05.",
   "exe": "<STRATA_DIR>/build-hip-gfx1101/strata-nemochonk.exe",
   "cwd": "<STRATA_DIR>",
   "server_cwd": "<STRATA_DIR>",

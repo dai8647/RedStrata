@@ -15,8 +15,11 @@
   - **Internal-State CUSUM + GDN-Safe EAT (`T=2` probe)** ported across **all three model families** (`NemoChonk-95B`, `Qwen4-35B-A3B`, and `Flash-Next-83GB`).
 - **RX 7800 XT `gfx1101` Tuning & Upstream Strata `v0.2.47` Ports (`q4_lite` / `flash_next`)**:
   - Includes the calibrated **[`tuning/gfx1101-hipblaslt-100500.txt`](tuning/gfx1101-hipblaslt-100500.txt)** table (`0` prefill fallbacks, up to `7.59×` GEMM speedup) requested in Issue #1, plus upstream `v0.2.47` ports (rocBLAS `<exe>/tuning/` auto-discovery, `STRATA_RDNA23_EXACT` prefill-share guard, 2-stage `15/16 → 3/4` OOM cache backoff, Wave64 `ballot_sync` safety).
+- **VRAM Cache-Biased MoE Router (`--cache-bias` / `NCX_CACHE_BIAS`, Strata PR #11523 Port) & Windows Clang AVX2 Fix (PR #12660)**:
+  - Opt-in zero-VRAM 64-byte register bitmask tie-breaking during decode (`T <= 8`) while preserving exact sigmoid routing weights (`0.0` default = 100% lossless). On RX 7800 XT 16 GB (`156/512` VRAM slots = `30.5%`), **`--cache-bias 0.05`** lifts `--bench` decode **`+58.3%` at 2K (`36.32 → 57.51 tok/s`, VRAM Hit `77.5% → 89.1%`)** and **`+70.6%` at 512 (`24.77 → 42.25 tok/s`)** while keeping MTP acceptance intact.
+  - Also ports upstream Strata PR #12660 (`__clang__` `no_fuse` barrier in `engine/src/quant/x86/` for Windows Clang AVX2 builds).
 - **Verified Modular Architecture & Unit Test Suite**:
-  - `nc_unit_test.exe`: **52 PASS / 1 SKIP** (single-GPU skip on multi-GPU P2P test), **0 source compiler warnings**.
+  - `nc_unit_test.exe`: **53 PASS / 1 SKIP** (single-GPU skip on multi-GPU P2P test; includes `--cache-bias` router verification), **0 source compiler warnings**.
   - `reasoning_guards_test.exe` (`q4_lite` & `flash_next`): **ALL PASS**.
 
 ---
@@ -57,6 +60,24 @@ VRAM layout at `131,072` max context: **Dense `4.35 GiB` + KV/Scratch `0.25 GiB`
 | Bench 2K Decode / VRAM Hit | `58.65 tok/s` / `76.5%` | **`60.84 tok/s`** (`+3.7%`) / `75.9%` | `57.64 tok/s` / `75.2%` |
 | Bench 16K Decode / VRAM Hit | `53.17 tok/s` / `74.4%` | **`54.08 tok/s`** (`+1.7%`) / **`76.7%`** | `54.56 tok/s` / `73.0%` |
 | Serve 16K Decode / TPOT p50 | `51.19 tok/s` / `25.67 ms` | **`52.78 tok/s`** (`+3.1%`) / **`23.88 ms`** | `51.09 tok/s` / `23.68 ms` |
+
+#### `--cache-bias` (Strata PR #11523) 4-Arm A/B Sweep (`--bench --pp 512,2048 --tg 128`, RX 7800 XT 16 GB)
+
+Because a 16 GB GPU holds `156/512` experts (`30.5%`) in VRAM, adding a tiny routing tie-break bias (`--cache-bias` or `NCX_CACHE_BIAS`, decode `T <= 8` only; exact sigmoid weights preserved) shifts borderline experts onto VRAM without spending any extra VRAM (`64 B` register bitmask):
+
+| Arm | Config | `pp 512` | `tg 128` @512 | VRAM Hit @512 | `pp 2048` | `tg 128` @2048 | VRAM Hit @2048 | MTP Acc @2048 | Apto Cold Experts @2048 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| A | Prod `f747156` (Baseline) | `302.89` | `24.77 tok/s` | `76.9%` | `833.20` | `36.32 tok/s` | `77.5%` | `64.9%` (`2.26`) | `585L / 2984` |
+| B | `--cache-bias 0.00` (Default / Lossless) | `295.43` | `31.11 tok/s` | `76.8%` | `834.62` | `35.91 tok/s` | `72.4%` | `79.3%` (`2.15`) | `564L / 2993` |
+| C | `--cache-bias 0.02` (Conservative) | `306.75` | `36.31 tok/s` | `83.4%` | `828.71` | `42.38 tok/s` (`+16.7%`) | `78.8%` | `76.8%` (`2.33`) | `533L / 2375` |
+| D | **`--cache-bias 0.05` (16 GB Recommended)** | **`312.63`** | **`42.25 tok/s`** (`+70.6%`) | **`87.4%`** | **`839.15`** | **`57.51 tok/s`** (`+58.3%`) | **`89.1%`** | `68.8%` (`2.42`) | **`270L / 911`** (`-69.5%`) |
+
+- **Recommended values / 推奨設定の目安**:
+  - `0.0` (default): 100% bit-exact lossless routing.
+  - `0.02`: Conservative speed boost (`+16.7%..+46.6%`) with minimal routing perturbation.
+  - `0.05`: Sweet spot for 16 GB VRAM split-offload rigs (`+58.3%..+70.6%` decode, `-69.5%` cold-expert Apto pressure, MTP acceptance preserved).
+- **Live HTTP `--serve` Quality Gate (`--cache-bias 0.05`, Pattern A `reasoning=high, temp=0.6, top_p=0.95, min_p=0.05`)**:
+  - Verified on Japanese RDNA3/HIP explanation + `vec_add` / `float4` kernel coding + strict JSON arithmetic (`58.3%` exact): **`59.72–66.47 tok/s`** warm decode (`40.32 tok/s` cold Turn 1), **0 Hangul / 0 `¥n` / 0 NaN / 0 Inf**, clean EAT exit (`147–316` think tok).
 
 #### Long-Horizon Agentic E2E Stress Test (58 Turns, up to 52K Context, Single-File Japanese Web App)
 
@@ -112,6 +133,7 @@ All Phase 2 / 2B / 3 optimizations are **CLI-flagged**, unit-tested, and A/B eva
 | **LSA-16 (LongCat Sparse Attention)** *(arXiv:2608.01662)* | NemoChonk | `--lsa-enable` `--lsa-sink-tokens 128` `--lsa-swa-tokens 512` `--lsa-cli-depth 1` | **ON** | 16-token page envelope (`LSA_PAGE=16`) + fixed sink/SWA + Cross-Layer Indexing (`32K/65K NIAH PASS`, `56.0 tok/s` @ 65K). |
 | **IndexServe INT8 `K_index` + VRAM Guard** *(arXiv:2611.41127)* | NemoChonk | `--idx-k-quant int8` `--min-experts-vram-gib 7.5` `--idx-k-host-offload` | **ON** | Quantizes DSA `K_index` to INT8 (`164.4 MiB`, saves `123.6 MiB` @ 128K) and asserts experts keep `>= 7.5 GiB` VRAM. |
 | **SP-MoE + HybriMoE LPT** *(arXiv:2510.10302 / 2504.05897)* | NemoChonk | Enabled in `split_hot` / LPT scheduler | **ON (Lossless)** | Priority-launches VRAM-resident WMMA GEMM on stream 0 while overlapping DMA + AVX2 CPU (small-batch cold experts). |
+| **VRAM Cache-Biased MoE Router** *(Strata PR #11523)* | NemoChonk | `--cache-bias <f>` / `NCX_CACHE_BIAS` | **Opt-in (`0.0` default; `0.02–0.05` for 16 GB)** | Zero-VRAM 64B register bitmask tie-break (`T <= 8`) keeping exact sigmoid weights; `+58.3%` `pp2048/tg128` (`36.32 → 57.51 tok/s`, VRAM Hit `89.1%`) at `0.05`. |
 | **EVICT Adaptive Verify `k*`** *(arXiv:2605.00342)* | NemoChonk | `--evict-adaptive-k` `--evict-profile-steps 32` | **Opt-in (OFF)** | Implemented & unit-tested; in 3-run ABBA, existing `Specter` outperformed EVICT on 2K (`60.84` vs `57.64 tok/s`), so kept opt-in. |
 | **MoE-SpAc Window Sensor** *(arXiv:2603.09983)* | NemoChonk | `--moe-spac` | **Opt-in (OFF)** | Promotes multi-hit window experts via `victim_spac()` + `poll()`; kept opt-in for specialized workloads. |
 | **CECAR ML Eviction & Pruning** *(arXiv:2611.20119)* | NemoChonk | `--cecar-evict` `--cecar-prune-thresh <f>` | **Opt-in (OFF)** | Feature-scored eviction + optional low-weight cold pruning (`0.0` default = lossless). |
@@ -171,7 +193,7 @@ $env:ROCM_SDK = "C:\path\to\_rocm_sdk_devel"
 $env:VS_VCVARS = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 .\build_hip_gfx1101.bat
 ```
-Run the full unit test suite (**52 PASS / 1 SKIP**, 0 source warnings):
+Run the full unit test suite (**53 PASS / 1 SKIP**, 0 source warnings):
 ```powershell
 $env:ROCBLAS_TENSILE_LIBPATH = "$env:ROCM_SDK\bin\rocblas\library"
 .\build-hip-gfx1101\nc_unit_test.exe
@@ -182,6 +204,7 @@ Copy [`configs/strata-nemochonk-95b-chips-qtip2.json`](configs/strata-nemochonk-
 ```powershell
 python serve/nemochonk_server.py --engine strata --config configs/strata-nemochonk-95b-chips-qtip2.json --port 8080
 ```
+**Optional 16 GB VRAM speed boost (`--cache-bias`)**: Base templates keep `--cache-bias 0.0` (100% lossless) by default. To enable the VRAM cache-biased router on 12–16 GB GPUs, either add `"--cache-bias", "0.05"` (or `"0.02"` for conservative tuning) before `"--serve"` in your config JSON, or set `$env:NCX_CACHE_BIAS = "0.05"` (`export NCX_CACHE_BIAS=0.05` on Linux).
 
 ### 3. Apply `q4_lite` / `flash_next` Patches (`Qwen4-35B` & `Flash-Next`)
 Apply [`patches/strata-qwen4-flashnext-gfx1101.patch`](patches/strata-qwen4-flashnext-gfx1101.patch) (and [`patches/strata-qwen4-flashnext-reasoning-guards.patch`](patches/strata-qwen4-flashnext-reasoning-guards.patch) if applying incrementally) on top of upstream Strata, copy [`tuning/gfx1101-hipblaslt-100500.txt`](tuning/gfx1101-hipblaslt-100500.txt) into `<build_dir>/tuning/`, and verify with `reasoning_guards_test.exe`.
@@ -195,9 +218,9 @@ Apply [`patches/strata-qwen4-flashnext-gfx1101.patch`](patches/strata-qwen4-flas
   - `nc_dsa_alloc.inl` / `nc_checkpoint.inl` — Unified DSA/LSA/IndexServe allocator & prefix checkpointing
   - `nc_lsa_indexserve.cuh` / `nc_hip_dsa_opt.cuh` / `nc_turboquant_sm86.cuh` — LSA-16, INT8 `K_index`, TurboQuant-4 KV
   - `nc_reasoning_guards.inl` — EAT, MTI, and Internal-State CUSUM guards
-  - `nc_cli_parse.hpp` / `nc_config.hpp` — Single-source CLI flag parser (119 flags) & defaults
+  - `nc_cli_parse.hpp` / `nc_config.hpp` — Single-source CLI flag parser (120 flags, incl. `--cache-bias`) & defaults
   - `nc_qtip_sm86.cuh` / `nc_hip_wmma_moe.cuh` / `nc_hip_gdp_fused.cuh` — RDNA3 Wave32 WMMA, QTIP v2 `u24`/`v_bfe_u32`, Fused GDP
-  - `nc_unit_test.cpp` / `nc_kernel_tests.cu` — 53-case unit & kernel parity test suite (`52 PASS / 1 SKIP`)
+  - `nc_unit_test.cpp` / `nc_kernel_tests.cu` — 54-case unit & kernel parity test suite (`53 PASS / 1 SKIP`)
 - `tuning/gfx1101-hipblaslt-100500.txt` — Calibrated RX 7800 XT (`gfx1101`) hipBLASLt GEMM tuning table (28 shapes, 0 fallbacks)
 - `serve/nemochonk_server.py` — Zero-dependency OpenAI-compatible HTTP server (SSE streaming, Tekken v15, native tool calling, `reasoning_content`)
 - `patches/` — RX 7800 XT (`gfx1101`) + Internal CUSUM / GDN-safe EAT + Strata `v0.2.47` patches for `q4_lite` (`Qwen4-35B`) & `flash_next` (`Swift-Qwen3.8`)
