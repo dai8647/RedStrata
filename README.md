@@ -2,7 +2,7 @@
 
 **AMD Radeon RDNA3 (`gfx1101` / RX 7800 XT 16 GB) Specialized Fork & HIP Port of [Strata](https://github.com/Niko1221/Strata)**
 
-> **Mistral 5 NemoChonk-Nano-95B-A7B (`CHiPS-QTIPv2-Hybrid`) at `54–61.5 tok/s` decode / `1,188–1,211 tok/s` prefill (65K NIAH PASS)**, **Qwen4-35B-A3B (`Unbound v2.0` + CPU Vision) at `84–116 tok/s`**, and **Swift-Qwen3.8-Flash-Next (`IQ3_S`, 83.6 GB) at `41.2–44.1 tok/s`** — all running locally on a single **16 GB AMD RX 7800 XT (`gfx1101`) + Ryzen 5 5500 (6C AVX2) + 96 GiB DDR4-2666 RAM (PCIe 3.0 x16)**.
+> **Mistral 5 NemoChonk-Nano-95B-A7B (`CHiPS-QTIPv2-Hybrid`) at `54–66.5 tok/s` decode / `1,188–1,211 tok/s` prefill (65K NIAH PASS)**, **Qwen4-35B-A3B (`Unbound v2.0` on Strata `v0.2.47` + CPU Vision) at `91–139.6 tok/s` decode / `2,343 tok/s` prefill**, and **Swift-Qwen3.8-Flash-Next (`IQ3_S`, 83.6 GB on Strata `v0.2.47`) at `44.2–61.0 tok/s` decode / `745 tok/s` prefill** — all running locally on a single **16 GB AMD RX 7800 XT (`gfx1101`) + Ryzen 5 5500 (6C AVX2) + 96 GiB DDR4-2666 RAM (PCIe 3.0 x16)**.
 
 ---
 
@@ -94,25 +94,31 @@ Because a 16 GB GPU holds `156/512` experts (`30.5%`) in VRAM, adding a tiny rou
 
 ---
 
-### 2. Qwen4-35B-A3B (`q4_lite` — Unbound v2.0 + CPU Vision + Reasoning Guards)
+### 2. Qwen4-35B-A3B (`q4_lite` — Strata `v0.2.47` + Unbound v2.0 + CPU Vision + Reasoning Guards)
 
-Full RX 7800 XT A/B report: [docs/FORK_BENCH_REPORT_QWEN4.md](docs/FORK_BENCH_REPORT_QWEN4.md) | Fork patch: [patches/strata-qwen4-flashnext-gfx1101.patch](patches/strata-qwen4-flashnext-gfx1101.patch)
+Full RX 7800 XT A/B report: [docs/FORK_BENCH_REPORT_QWEN4.md](docs/FORK_BENCH_REPORT_QWEN4.md) | Upstream `v0.2.47` (`03bfd7fa6`) + PR `#12660` + Reasoning Guards patch: [patches/strata-v0247-gfx1101-reasoning-guards.patch](patches/strata-v0247-gfx1101-reasoning-guards.patch)
 
-- **Speed (`strata-q4lite.exe` + `gfx1101-hipblaslt-100500.txt` + L3 JA-48K Draft Vocab)**:
-  - Deterministic A/B vs official `0.1.76`: **84.7 tok/s** JA Thinking (`+11.0%`), **97.3 tok/s** Python Code (`+7.2%`), **1,912.5 tok/s** 4.6K prefill (`+17.2%`), **99.6–116.3 tok/s** warm cache, **83.9 tok/s** decode at 41K context.
-  - **Unbound v2.0 (`Q4_K_M-Paired` + shared `Q5_0` Engram 00002)**: **90–110.6 tok/s** (VRAM Hit up to `94.1%`), `0%` CJK/EN leakage, `-55%` agent JSON thinking overhead vs v1.4.
-  - **CPU Vision (`strata-vision-hip.exe` + `mmproj-BF16.gguf`, `"gpu": false`)**: `0 MiB` VRAM overhead (preserves 100% of MoE expert slots), **1.75–2.48 s** E2E vision response.
+- **Strata `v0.2.47` (`03bfd7fa6`) + Reasoning Guards Live HTTP `--serve` (RX 7800 XT 16 GB, `Unbound v2.0 Q4_K_M-Paired`, `STRATA_HC_Q8=0`, `--adapt-async 1`, `--cusum-internal-guard --eat-enable`)**:
+  - **Startup**: `33.1 s` (`1,264 MiB` free VRAM, `hipBLASLt 100500` enabled).
+  - **Long Prefill (`5,753 tok`)**: **`2,343.1 tok/s`** (`2,455 ms`, up from `1,912.5 tok/s` on `v0.2.29`, **`+22.5%`**).
+  - **Decode**: **`91.4 tok/s`** cold Turn 1 → **`108.7 tok/s`** pass-2 (VRAM Hit `94.1%`); **`102.5 tok/s`** cold @5.7K ctx → **`139.6 tok/s`** pass-2 (VRAM Hit **`97.2%`**); **`101.0 tok/s`** warm Turn 3 @6.0K ctx (`5,972` reused).
+  - **Quality Gate**: **0 Hangul / 0 `¥n` / 0 NaN / 0 Inf** across all turns.
+- **CPU Vision (`strata-vision-hip.exe` + `mmproj-BF16.gguf`, `"gpu": false`)**: `0 MiB` VRAM overhead (preserves 100% of MoE expert slots), **1.75–2.48 s** E2E vision response.
 - **Reasoning Guards A/B (`--cusum-internal-guard --eat-enable`, `qwen4_flashnext_guards_postfix.json`)**:
   - Loop prompt (`loop_cusum`): OFF hit `1,024` token ceiling with no `</think>` (`0` answer tokens); **ON tripped Internal CUSUM at `519` think tokens** (or EAT at `140` tokens) and cleanly closed `</think>`.
   - Sampled Japanese coding (`sampled_code`): OFF spent `1,014` think tokens (`9` answer tokens); **ON triggered EAT at `339` think tokens (`-66.6%` thinking)** and generated a full `684`-token answer at **`92.96 tok/s`** (`+9.5%` vs `84.91 tok/s` OFF).
 
 ---
 
-### 3. Swift-Qwen3.8-Flash-Next (`IQ3_S`, 83.55 GB GGUF)
+### 3. Swift-Qwen3.8-Flash-Next (`IQ3_S`, 83.55 GB GGUF — Strata `v0.2.47` + Reasoning Guards)
 
-- **Windows 11 (`strata-flashnext.exe`, 16 GB VRAM + 42.1 GiB pinned RAM, 65K ctx)**:
-  - Sustained **`41.2–44.1 tok/s`** decode (`0 GB` disk spill), `63.9 tok/s` short prefill (`--kv k8v4`, `--pcie-frac 0.35`, `--vram-reserve-mib 1152`).
-  - With `--cusum-internal-guard --eat-enable`: math/code thinking trimmed `-10%` to `-33%` (`218 → 146/196` tok, `205 → 160` tok) with `0` speed loss (`41.1–43.8 tok/s`).
+Upstream `v0.2.47` (`03bfd7fa6`) + PR `#12660` + Reasoning Guards patch: [patches/strata-v0247-gfx1101-reasoning-guards.patch](patches/strata-v0247-gfx1101-reasoning-guards.patch)
+
+- **Windows 11 Live HTTP `--serve` (`strata-flashnext.exe` / `strata.exe`, 16 GB VRAM + 41.61 GiB pinned RAM, 65K ctx, `--kv k8v4`, `--pcie-frac 0.35`, `--vram-reserve-mib 1536`, `--adapt-async 1`, `STRATA_HC_Q8=0`)**:
+  - **Long Prefill (`6,012 tok`)**: **`745.2–754.3 tok/s`** (`7,971–8,068 ms`, **`+31.5%..+33.1%`** vs `v0.2.29` `566.6 tok/s`).
+  - **Decode**: **`44.2–45.4 tok/s`** cold (`+11.3%` vs `v0.2.29` `39.7 tok/s`), **`48.0 tok/s`** pass-2 (VRAM Hit **`91.4%`**), **`61.0 tok/s`** warm Turn 3 @6.4K ctx (`6,395` reused, VRAM Hit `90.5%`, MTP `22/26`).
+  - **Startup & Stability**: `62.4–63.1 s` load (`1,600–1,604 MiB` free VRAM, `hipBLASLt 100500` enabled, `0` disk spill), **0 Hangul / 0 `¥n` / 0 NaN / 0 Inf**.
+  - **With `--cusum-internal-guard --eat-enable`**: math/code thinking trimmed `-10%` to `-33%` (`218 → 146/196` tok, `205 → 160` tok) with `0` speed loss.
 
 ---
 

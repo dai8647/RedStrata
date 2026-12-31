@@ -1,9 +1,9 @@
 {
-  "_comment": "Qwen4-35B-A3B-Unbound v2.0 Q4_K_M-Paired production profile (strata-q4lite.exe + Q5_0 PLE + L3 JA-48K draft vocab + Internal CUSUM + GDN-safe EAT + CPU Vision mmproj-BF16 + gfx1101 hipBLASLt tuning table). On Linux TTM, set --conversation-cache-mib 0 if stalls occur.",
+  "_comment": "Qwen4-35B-A3B-Unbound v2.0 Q4_K_M-Paired production profile for Strata v0.2.47 (03bfd7fa6) + patches/strata-v0247-gfx1101-reasoning-guards.patch (strata-q4lite.exe + Q5_0 PLE + L3 JA-48K draft vocab + Internal CUSUM + GDN-safe EAT + CPU Vision mmproj-BF16 + gfx1101 hipBLASLt 100500 tuning). On Linux TTM, set --conversation-cache-mib 0 if stalls occur.",
   "exe": "<STRATA_DIR>/build-hip-fork-gfx1101/strata-q4lite.exe",
   "cwd": "<STRATA_DIR>",
-  "server_cwd": "<STRATA_SERVE_DIR>",
-  "pythonpath": "<STRATA_SERVE_DIR>/terminal",
+  "server_cwd": "<STRATA_V0247_DIR>",
+  "pythonpath": "<STRATA_V0247_DIR>/terminal",
   "server_module": "serve.server",
   "arch": "qwen4exp_q4_lite",
   "backend": "hip",
@@ -29,14 +29,15 @@
     "<ROCM_BIN>"
   ],
   "env": {
+    "ROCBLAS_TENSILE_LIBPATH": "<ROCM_BIN>/rocblas/library",
+    "STRATA_HIPBLASLT_TUNING": "<STRATA_DIR>/tuning/gfx1101-hipblaslt-100500.txt",
     "STRATA_HIP_WMMA": "1",
+    "STRATA_HC_Q8": "0",
     "STRATA_EXCHANGE_ROTATE": "1",
     "STRATA_MTP_HIP_PRIO": "1",
-    "STRATA_RDNA23": "1",
     "STRATA_LOOKAHEAD": "1",
     "STRATA_ATTN_LANECELL": "0",
-    "STRATA_ATTN_PRE75": "1",
-    "STRATA_HIPBLASLT_TUNING": "<STRATA_DIR>/tuning/gfx1101-hipblaslt-100500.txt"
+    "STRATA_ATTN_PRE75": "1"
   },
   "args": [
     "--pack", "<STRATA_DIR>/packs/qwen4_35b_unbound_q4k/pack",
@@ -53,6 +54,7 @@
     "--adapt-every", "2",
     "--adapt-decay", "0.92",
     "--adapt-swaps", "192",
+    "--adapt-async", "1",
     "--expert-profile-save-every", "256",
     "--pool-workers", "5",
     "--host-core", "last",
@@ -60,7 +62,7 @@
     "--resident-budget-gib", "44",
     "--conversation-cache-mib", "16384",
     "--max-context", "65536",
-    "--vram-reserve-mib", "1216",
+    "--vram-reserve-mib", "1280",
     "--mtp-q4", "all",
     "--expert-profile", "<STRATA_DIR>/packs/qwen4_35b_unbound_q4k/expert-profile-qwen4-35b-unbound.bin",
     "--expert-profile-save", "<STRATA_DIR>/packs/qwen4_35b_unbound_q4k/expert-profile-qwen4-35b-unbound.bin",
